@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -30,24 +29,32 @@ const (
 type Engine struct {
 	app *App
 
-	// life 串行化 Start/Stop/Restart：配置校验最长 90 秒，不能只靠检查 running
-	// 后再解锁，否则 HTTP、自启与看门狗可以并发拉起两个内核。
+	// life 串行化进程接管、配置应用和转发操作。mu 独立接受停止请求。
 	life sync.Mutex
 	// iptMu 串行化 iptables 读写，避免看门狗与 Stop 交错。
 	iptMu sync.Mutex
 
 	mu        sync.Mutex
-	cmd       *exec.Cmd
+	core      *workingCore
 	running   bool
 	startedAt time.Time
 	lastErr   string
 	// lastCfgHash 是内核最近一次成功加载的配置哈希。设置保存时用它判断
 	// 配置是否真的变化，避免只为 UA/密码这类不影响内核的字段重新解析 geosite。
 	lastCfgHash string
-	// gen 标识当前生命周期。进程退出时只有仍然是自己这一代才允许清理规则，
-	// 否则旧进程会把新实例的 iptables 清掉。
-	gen     uint64
-	cmdDone chan struct{}
+	// A live load may have moved the listener away from the startup preference.
+	// A new core evaluates the preference against its own startup settings.
+	qualityPortUncertain bool
+	// configuredResources 记录最近一次为本代构建并交给核心的规则引用。
+	configuredResources ruleResource
+	// gen 在登记工作核时递增，intent 在人工操作接管时递增。
+	gen, intent, stopSeq uint64
+	wanted, closing      bool
+	stopping             int
+
+	// 清理结果由 life 保护，覆盖无核兜底或当前登记代。
+	rulesCleanupDone bool
+	rulesCleanupErr  error
 
 	applied   bool
 	lastApply int64
@@ -59,12 +66,11 @@ type Engine struct {
 	recoverMu       sync.Mutex
 	recoverAttempts int
 	recoverNextAt   time.Time
-	recoverLastErr  string
 	recoverState    recoveryState
 }
 
 func NewEngine(app *App) *Engine {
-	return &Engine{app: app, stopWatch: make(chan struct{})}
+	return &Engine{app: app, wanted: engineWanted(app.dataDir), stopWatch: make(chan struct{})}
 }
 
 func (e *Engine) Prepare() error {
@@ -80,7 +86,7 @@ func (e *Engine) Prepare() error {
 func (e *Engine) Running() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.running
+	return e.runningLocked()
 }
 
 // waitCoreReady 等待 mihomo 的 external-controller 真正可用。
@@ -102,16 +108,16 @@ func (e *Engine) waitCoreReady(timeout time.Duration) bool {
 func (e *Engine) PID() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.running || e.cmd == nil || e.cmd.Process == nil {
+	if !e.runningLocked() || e.core == nil || e.core.cmd == nil || e.core.cmd.Process == nil {
 		return 0
 	}
-	return e.cmd.Process.Pid
+	return e.core.cmd.Process.Pid
 }
 
 func (e *Engine) Uptime() int64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.running {
+	if !e.runningLocked() {
 		return 0
 	}
 	return int64(time.Since(e.startedAt).Seconds())
@@ -130,9 +136,7 @@ func (e *Engine) rulesPresent() bool {
 	if os.Getenv("MLCLASH_NO_IPTABLES") == "1" {
 		return true
 	}
-	e.app.mu.RLock()
-	s := e.app.settings
-	e.app.mu.RUnlock()
+	s := e.app.settingsSnapshot()
 	lanIf := s.LanIf
 	if lanIf == "" {
 		lanIf = "br0"
@@ -194,122 +198,6 @@ func (e *Engine) rotateLog() {
 	}
 }
 
-// Start 校验配置后启动内核，并应用透明代理规则。
-func (e *Engine) Start() error {
-	e.life.Lock()
-	defer e.life.Unlock()
-	return e.startLocked()
-}
-
-func (e *Engine) startLocked() error {
-	e.mu.Lock()
-	if e.running {
-		e.mu.Unlock()
-		return nil
-	}
-	e.mu.Unlock()
-
-	e.ensureOvercommit()
-
-	if err := e.app.WriteConfig(); err != nil {
-		// 还没加订阅时生成不出完整配置。以前这里直接返回错误，用户看到的就是
-		// 「点击启动 → 校验失败」，还以为是内核坏了。改成用最小配置先把内核跑起来。
-		if strings.Contains(err.Error(), "还没有订阅") || strings.Contains(err.Error(), "没有可用的订阅") {
-			e.app.addLog("warning", "还没有订阅，内核将以最小配置启动（添加订阅后会自动重载）")
-			if werr := e.app.writeMinimalConfig(); werr != nil {
-				return werr
-			}
-		} else {
-			return err
-		}
-	}
-	if !fileExists(e.app.mihomoPath) {
-		return fmt.Errorf("找不到 mihomo 内核：%s", e.app.mihomoPath)
-	}
-
-	_ = os.MkdirAll(filepath.Join(e.app.dataDir, "logs"), 0o755)
-
-	// 配置校验：把 mihomo 的报错原文回传，避免“启动后秒退”无从排查
-	if err := e.validateConfig(); err != nil {
-		return err
-	}
-
-	e.rotateLog()
-	lf, err := os.OpenFile(e.app.logPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return fmt.Errorf("打开日志文件失败: %v", err)
-	}
-
-	cmd := exec.Command(e.app.mihomoPath, "-d", e.app.dataDir, "-f", e.app.configPath())
-	cmd.Stdout = lf
-	cmd.Stderr = lf
-	cmd.Dir = e.app.dataDir
-	cmd.Env = append(os.Environ(), "SAFE_PATHS=1")
-
-	if err := cmd.Start(); err != nil {
-		lf.Close()
-		return fmt.Errorf("启动内核失败: %v", err)
-	}
-
-	done := make(chan struct{})
-	e.mu.Lock()
-	e.cmd = cmd
-	e.running = true
-	e.startedAt = time.Now()
-	e.lastErr = ""
-	e.gen++
-	gen := e.gen
-	e.cmdDone = done
-	e.mu.Unlock()
-
-	a := e.app
-	a.invalidateCoreCache()
-	setEngineWanted(a.dataDir, true)
-	a.addLog("info", fmt.Sprintf("mihomo 已启动（pid %d）", cmd.Process.Pid))
-
-	go func() {
-		err := cmd.Wait()
-		lf.Close()
-
-		e.mu.Lock()
-		current := e.gen == gen && e.cmd == cmd
-		if current {
-			e.running = false
-			e.cmd = nil
-		}
-		e.mu.Unlock()
-		close(done)
-
-		if !current {
-			// Stop/Restart 已经接管这一代，规则由接管方清理。
-			return
-		}
-		_ = e.ClearIptables()
-		if err != nil {
-			a.addLog("error", fmt.Sprintf("mihomo 进程退出：%v", err))
-			e.setErr(fmt.Sprintf("进程退出：%v", err))
-		} else {
-			a.addLog("warning", "mihomo 进程已退出")
-		}
-	}()
-
-	if err := e.waitReady(20*time.Second, gen); err != nil {
-		_ = e.stopLocked(false)
-		return err
-	}
-	e.mu.Lock()
-	e.lastCfgHash = fileSHA256(e.app.configPath())
-	e.mu.Unlock()
-
-	if err := e.ApplyIptables(); err != nil {
-		a.addLog("warning", "应用转发规则失败："+err.Error())
-	}
-
-	e.ensureGlobalSelector()
-	e.startWatchdog()
-	return nil
-}
-
 // validateConfig 调 `mihomo -t` 校验配置。配置内容与内核都没变时复用上次结果，
 // 避免每次启动都在路由器上重跑一遍（对 UPX 压缩过的内核尤其省时间）。
 func (e *Engine) validateConfig() error {
@@ -343,111 +231,8 @@ func (e *Engine) setErr(s string) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) waitReady(timeout time.Duration, gen uint64) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		e.mu.Lock()
-		alive := e.running && e.gen == gen
-		e.mu.Unlock()
-		if !alive {
-			return errors.New("内核启动后立即退出，请查看日志")
-		}
-		if _, err := e.app.clash.Version(); err == nil {
-			return nil
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	return errors.New("内核启动超时（RESTful API 未就绪）")
-}
-
-// Stop 停止内核并清理规则。
-func (e *Engine) Stop() error {
-	e.life.Lock()
-	defer e.life.Unlock()
-	return e.stopLocked(false)
-}
-
-// Shutdown 处理面板进程退出信号。与用户在界面上点「停止」不同，
-// 这里要保留「用户希望引擎运行」的标记，否则 ctl.sh restart / 系统服务重启后
-// 面板会认为引擎是被用户停掉的，永远不会自动恢复（代理直接断掉）。
-func (e *Engine) Shutdown() error {
-	e.life.Lock()
-	defer e.life.Unlock()
-	return e.stopLocked(true)
-}
-
-// stopLocked 要求调用方持有 e.life。keepWanted=true 时保留「用户希望它运行」
-// 的标记（内部重启用），否则一并清除。
-func (e *Engine) stopLocked(keepWanted bool) error {
-	e.mu.Lock()
-	cmd := e.cmd
-	done := e.cmdDone
-	running := e.running
-	// 递增代际：旧的 cmd.Wait 看到代际不匹配后不再清理规则，
-	// 由本次 Stop 统一清理，避免和随后启动的新实例互相踩。
-	e.gen++
-	e.running = false
-	e.cmd = nil
-	e.mu.Unlock()
-
-	e.app.invalidateCoreCache()
-	_ = e.ClearIptables()
-	if !keepWanted {
-		setEngineWanted(e.app.dataDir, false)
-	}
-
-	if cmd == nil || cmd.Process == nil {
-		if running {
-			e.app.addLog("info", "mihomo 已停止")
-		}
-		return nil
-	}
-
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	if !waitClosed(done, 7*time.Second) {
-		_ = cmd.Process.Kill()
-		waitClosed(done, 2*time.Second)
-	}
-	e.app.addLog("info", "mihomo 已停止")
-	return nil
-}
-
-func waitClosed(ch <-chan struct{}, d time.Duration) bool {
-	if ch == nil {
-		return true
-	}
-	select {
-	case <-ch:
-		return true
-	case <-time.After(d):
-		return false
-	}
-}
-
-// Restart 重启内核。
-func (e *Engine) Restart() error {
-	e.life.Lock()
-	defer e.life.Unlock()
-
-	// Restart 是「内部重启」，不能改变用户意图：保留 enabled 标记，
-	// 否则 Start 一旦失败（配置异常/内核起不来）就不会再被看门狗拉起。
-	wanted := engineWanted(e.app.dataDir)
-	if err := e.stopLocked(true); err != nil {
-		return err
-	}
-	time.Sleep(500 * time.Millisecond)
-	if err := e.startLocked(); err != nil {
-		if wanted {
-			e.app.addLog("error", "内核重启失败，已保留运行意图，稍后自动重试："+err.Error())
-		}
-		return err
-	}
-	return nil
-}
-
 // writeMinimalConfig 在「还没有订阅」时写一份能让内核跑起来的最小配置。
-func (a *App) writeMinimalConfig() error {
-	s := a.settings
+func (a *App) writeMinimalConfig(s Settings) error {
 	cfg := map[string]any{
 		"mixed-port":          s.MixedPort,
 		"redir-port":          s.RedirPort,
@@ -477,61 +262,111 @@ func fileSHA256(path string) string {
 // 旧配置会被还原、运行中的内核继续用旧配置。GEOSITE 启用后 `mihomo -t`
 // 每次要加载 4MB geosite（约 3 秒），设置保存会明显变慢。
 func (e *Engine) Reload() error {
-	if !e.Running() {
-		return nil
+	result, err := e.reloadFor(e.ticket(), true)
+	if result == actionSkipped {
+		return errEngineRevoked
 	}
-	oldCfg, _ := os.ReadFile(e.app.configPath())
-	if err := e.app.WriteConfig(); err != nil {
-		return err
+	return err
+}
+
+func (e *Engine) reloadFor(ticket engineTicket, explicit bool) (engineAction, error) {
+	e.life.Lock()
+	defer e.life.Unlock()
+	return e.reloadLocked(ticket, explicit, committedRuleResource{})
+}
+
+func (e *Engine) reloadLocked(ticket engineTicket, explicit bool, resource committedRuleResource) (engineAction, error) {
+	e.mu.Lock()
+	core := e.core
+	admitted := e.admittedLocked(ticket)
+	ready := e.readyLocked(ticket)
+	e.mu.Unlock()
+	if !admitted || !resource.current(e.app) {
+		return actionSkipped, nil
+	}
+	if !ready {
+		if !explicit {
+			return actionSkipped, nil
+		}
+		if core != nil {
+			return actionFailed, errCoreReaping
+		}
+	}
+
+	var oldCfg []byte
+	if core != nil {
+		oldCfg, _ = os.ReadFile(e.app.configPath())
+	}
+	input := e.app.snapshotConfig()
+	cfg, err := e.app.buildConfig(input)
+	if err != nil {
+		if resource.kind != 0 &&
+			(strings.Contains(err.Error(), "还没有订阅") || strings.Contains(err.Error(), "没有可用的订阅")) {
+			return actionSkipped, nil
+		}
+		return actionFailed, err
+	}
+	rules, _ := cfg["rules"].([]any)
+	resources := configuredRuleResources(rules)
+	if resource.kind != 0 && resources&resource.kind == 0 {
+		return actionSkipped, nil
+	}
+	e.mu.Lock()
+	if !e.admittedLocked(ticket) || (core != nil && !e.readyLocked(ticket)) || !resource.current(e.app) {
+		e.mu.Unlock()
+		return actionSkipped, nil
+	}
+	err = writeJSONAtomic(e.app.configPath(), cfg)
+	e.mu.Unlock()
+	if err != nil {
+		return actionFailed, err
+	}
+	if core == nil {
+		return actionCompleted, nil
 	}
 	newHash := fileSHA256(e.app.configPath())
+	// life 保持本代所有权。通过下方准入的 REST 请求由随后进入 life 的 Stop 收尾。
 	e.mu.Lock()
+	ready = e.readyLocked(ticket) && resource.current(e.app)
 	sameAsRunning := e.lastCfgHash != "" && e.lastCfgHash == newHash
+	if ready && !sameAsRunning && !qualityPortFits(e.app.qualityPortNum, input.settings) {
+		e.qualityPortUncertain = true
+	}
 	e.mu.Unlock()
-	// 很多设置（UA、密码等）不改变内核配置，不必让内核重新解析 geosite。
-	if sameAsRunning {
-		if err := e.ApplyIptables(); err != nil {
-			e.app.addLog("warning", "刷新转发规则失败："+err.Error())
+	if !ready {
+		return actionSkipped, nil
+	}
+	if !sameAsRunning {
+		if err := e.app.clash.ReloadConfig(e.app.configPath()); err != nil {
+			if oldCfg != nil {
+				_ = writeFileAtomic(e.app.configPath(), oldCfg, 0o600)
+			}
+			e.app.addLog("warning", "热重载失败，当前内核继续使用旧配置："+err.Error())
+			return actionFailed, err
 		}
-		e.ensureGlobalSelector()
-		e.app.invalidateCoreCache()
-		return nil
+		e.mu.Lock()
+		e.lastCfgHash = newHash
+		e.configuredResources = resources
+		e.mu.Unlock()
+		e.app.addLog("info", "配置已热重载")
 	}
-	// running 标记在内核 API 就绪之前就置位；刚开机/刚重启时立即改设置
-	// 可能拿到 connection refused。短暂等待，避免误报 500。
-	if !e.waitCoreReady(15 * time.Second) {
-		return fmt.Errorf("内核尚未就绪，请稍后重试")
+	result, err := e.applyIptablesLocked(ticket)
+	if err != nil {
+		e.app.addLog("warning", "刷新转发规则失败："+err.Error())
 	}
-	if err := e.app.clash.ReloadConfig(e.app.configPath()); err != nil {
-		if oldCfg != nil {
-			_ = writeFileAtomic(e.app.configPath(), oldCfg, 0o600)
-		}
-		e.app.addLog("warning", "热重载失败，当前内核继续使用旧配置："+err.Error())
-		return err
-	}
-	e.mu.Lock()
-	e.lastCfgHash = newHash
-	e.mu.Unlock()
-	if err := e.ApplyIptables(); err != nil {
-		e.app.addLog("warning", "重载后刷新转发规则失败："+err.Error())
-	}
-	e.ensureGlobalSelector()
+	e.ensureGlobalSelector(ticket, input.settings.Mode)
 	e.app.invalidateCoreCache()
-	e.app.addLog("info", "配置已热重载")
-	return nil
+	if sameAsRunning && result == actionSkipped {
+		return actionSkipped, nil
+	}
+	return actionCompleted, nil
 }
 
 // ensureGlobalSelector 让 mihomo 内置的 GLOBAL 选择器跟随主策略组。
 // mihomo 的 GLOBAL 默认是 DIRECT；面板切到「全局」模式时如果没有显式设置，
 // 所有流量仍然直连，设置看起来保存成功但实际不生效。
-func (e *Engine) ensureGlobalSelector() {
-	if !e.Running() {
-		return
-	}
-	e.app.mu.RLock()
-	mode := e.app.settings.Mode
-	e.app.mu.RUnlock()
-	if mode != "global" {
+func (e *Engine) ensureGlobalSelector(ticket engineTicket, mode string) {
+	if mode != "global" || !e.ready(ticket) {
 		return
 	}
 	proxies, err := e.app.clash.Proxies()
@@ -556,6 +391,9 @@ func (e *Engine) ensureGlobalSelector() {
 	if !contained {
 		return // 无订阅的最小配置里没有主组
 	}
+	if !e.ready(ticket) {
+		return
+	}
 	if err := e.app.clash.Select("GLOBAL", groupMain); err != nil {
 		e.app.addLog("warning", "设置 GLOBAL 选择器失败："+err.Error())
 		return
@@ -578,49 +416,38 @@ type recoveryState struct {
 
 // maybeAutoRecover 在内核本该运行却不在运行时尝试拉起（带退避）。
 func (e *Engine) maybeAutoRecover(now time.Time) {
-	if e.Running() {
-		return
-	}
-	if !engineWanted(e.app.dataDir) {
-		return // 用户主动停止过
-	}
-	e.app.mu.RLock()
-	autoStart := e.app.settings.AutoStart
-	e.app.mu.RUnlock()
-	if !autoStart {
-		return // 明确关了开机自启，交给用户手动处理
-	}
+	e.recoverFor(e.ticket(), now)
+}
+
+func (e *Engine) recoverFor(ticket engineTicket, now time.Time) {
+	e.life.Lock()
+	defer e.life.Unlock()
 
 	e.recoverMu.Lock()
-	if now.Before(e.recoverNextAt) {
-		e.recoverMu.Unlock()
-		return
-	}
-	e.recoverAttempts++
-	attempt := e.recoverAttempts
+	due := !now.Before(e.recoverNextAt)
+	attempt := e.recoverAttempts + 1
 	e.recoverMu.Unlock()
-
-	e.app.addLog("warning", fmt.Sprintf("检测到内核未运行，尝试自动恢复（第 %d 次）", attempt))
-	err := e.Start()
-
-	e.recoverMu.Lock()
-	if err != nil {
-		e.recoverLastErr = err.Error()
-		idx := attempt - 1
-		if idx >= len(recoverBackoff) {
-			idx = len(recoverBackoff) - 1
-		}
+	if !due {
+		return
+	}
+	result, err := e.startLocked(runRequest{ticket: ticket, source: runRecovery})
+	switch result {
+	case actionFailed:
+		idx := min(attempt-1, len(recoverBackoff)-1)
+		e.recoverMu.Lock()
+		e.recoverAttempts = attempt
 		e.recoverNextAt = now.Add(recoverBackoff[idx])
-		e.recoverState = recoveryState{Attempts: attempt, LastErr: e.recoverLastErr, NextAt: e.recoverNextAt.Unix()}
+		e.recoverState = recoveryState{Attempts: attempt, LastErr: err.Error(), NextAt: e.recoverNextAt.Unix()}
 		e.recoverMu.Unlock()
-		e.app.addLog("error", "自动恢复失败："+err.Error())
-		return
+		e.app.addLog("error", fmt.Sprintf("第 %d 次自动恢复失败：%v", attempt, err))
+	case actionCompleted:
+		e.recoverMu.Lock()
+		e.recoverAttempts = 0
+		e.recoverNextAt = time.Time{}
+		e.recoverState = recoveryState{Recovered: now.Unix()}
+		e.recoverMu.Unlock()
+		e.app.addLog("info", "内核已自动恢复运行")
 	}
-	e.recoverAttempts = 0
-	e.recoverNextAt = time.Time{}
-	e.recoverState = recoveryState{Attempts: 0, Recovered: now.Unix()}
-	e.recoverMu.Unlock()
-	e.app.addLog("info", "内核已自动恢复运行")
 }
 
 // RecoverState 返回自动恢复的可展示状态。
@@ -640,16 +467,17 @@ func (e *Engine) startWatchdog() {
 				case <-e.stopWatch:
 					return
 				case <-t.C:
-					if e.Running() && !e.rulesPresent() {
-						if err := e.ApplyIptables(); err != nil {
+					ticket := e.ticket()
+					if e.ready(ticket) && !e.rulesPresent() {
+						result, err := e.applyIptablesFor(ticket)
+						if err != nil {
 							e.app.addLog("warning", "转发规则被重置，恢复失败："+err.Error())
-						} else {
+						} else if result == actionCompleted {
 							e.app.addLog("info", "转发规则已被重置，已自动恢复")
 						}
 					}
 					// 内核意外退出（崩溃 / 定时重启失败 / 被 OOM 杀掉）时自动拉起：
-					// 只有当「用户希望它运行」（enabled 标记存在）且开启了开机自启才动作，
-					// 手动点过停止的不会被复活。
+					// 按本面板运行意图和自启开关决定是否恢复。
 					e.maybeAutoRecover(time.Now())
 				}
 			}
@@ -765,68 +593,84 @@ func (a *App) restartScheduler() {
 	}
 }
 
-// checkScheduledRestart 判断此刻是否该重启内核；供调度器与单元测试复用。
-func (a *App) checkScheduledRestart(now time.Time) {
+type restartPlan struct {
+	at        time.Time
+	reason    string
+	dailyDate string
+}
+
+func (a *App) scheduledRestartDue(now time.Time) restartPlan {
 	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.scheduledRestartDueLocked(now)
+}
+
+func (a *App) scheduledRestartDueLocked(now time.Time) restartPlan {
 	s := a.settings
-	a.mu.RUnlock()
-	// 总开关关闭时，即使填了「每天固定时刻」也不重启。
 	if !s.AutoRestart {
-		return
-	}
-	if !a.engine.Running() {
-		return
+		return restartPlan{}
 	}
 
 	a.restartMu.Lock()
-	cooldown := a.restartCooldown
-	a.restartMu.Unlock()
-	if now.Before(cooldown) {
+	defer a.restartMu.Unlock()
+	if now.Before(a.restartCooldown) {
+		return restartPlan{}
+	}
+
+	today := now.Format("2006-01-02")
+	if hh, mm, ok := parseHHMM(s.RestartAt); ok && a.lastDailyDate != today {
+		if now.Hour()*60+now.Minute() >= hh*60+mm {
+			return restartPlan{now, "每天 " + s.RestartAt + " 定时重启", today}
+		}
+	}
+	last := a.lastRestartAt
+	if last == 0 {
+		last = a.startedAt.Unix()
+	}
+	if s.RestartEveryHours > 0 && now.Unix()-last >= int64(s.RestartEveryHours)*3600 {
+		return restartPlan{now, "每 " + itoa(s.RestartEveryHours) + " 小时定时重启", ""}
+	}
+	return restartPlan{}
+}
+
+func (a *App) checkScheduledRestart(now time.Time) {
+	ticket := a.engine.ticket()
+	if !a.engine.ready(ticket) {
 		return
 	}
-
-	// 1) 每天固定时刻：当天到点且今天还没执行过
-	today := now.Format("2006-01-02")
-	if s.RestartAt != "" {
-		a.restartMu.Lock()
-		doneToday := a.lastDailyDate == today
-		a.restartMu.Unlock()
-		if hh, mm, ok := parseHHMM(s.RestartAt); ok && !doneToday {
-			if now.Hour()*60+now.Minute() >= hh*60+mm {
-				a.performScheduledRestart("每天 "+s.RestartAt+" 定时重启", today)
-				return
-			}
-		}
-	}
-
-	// 2) 周期重启：距上次重启（没有记录时从面板启动算起）超过 N 小时
-	if s.AutoRestart && s.RestartEveryHours > 0 {
-		last := a.lastRestart()
-		if last == 0 {
-			last = a.startedAt.Unix()
-		}
-		if now.Unix()-last >= int64(s.RestartEveryHours)*3600 {
-			a.performScheduledRestart("每 "+itoa(s.RestartEveryHours)+" 小时定时重启", "")
-		}
+	if plan := a.scheduledRestartDue(now); plan.reason != "" {
+		a.performScheduledRestart(ticket, plan)
 	}
 }
 
-// restartEngine 是定时重启的注入点，测试可替换为桩函数，
-// 避免为了验证调度逻辑去启动真实内核。
-var restartEngine = func(e *Engine) error { return e.Restart() }
+// restartEngine 是定时重启的注入点，单测可在同一授权检查下替换执行。
+var restartEngine = (*Engine).restartLocked
 
-// performScheduledRestart 执行一次定时重启并落盘进度；失败只记日志，不 panic。
-func (a *App) performScheduledRestart(reason, dailyDate string) {
-	a.addLog("info", "定时重启内核："+reason)
-	err := restartEngine(a.engine)
+func (a *App) performScheduledRestart(ticket engineTicket, plan restartPlan) {
+	e := a.engine
+	e.life.Lock()
+	defer e.life.Unlock()
+
+	req := runRequest{ticket: ticket, source: runScheduled, plan: plan}
+	allowed := e.lockRun(req) && e.readyLocked(ticket)
+	e.mu.Unlock()
+	if !allowed {
+		return
+	}
+	result, err := restartEngine(e, req)
+	if result == actionSkipped || result == actionSatisfied {
+		return
+	}
+	a.addLog("info", "定时重启内核："+plan.reason)
 
 	a.restartMu.Lock()
-	if dailyDate != "" {
-		a.lastDailyDate = dailyDate
+	if plan.dailyDate != "" {
+		a.lastDailyDate = plan.dailyDate
 	}
-	if err != nil {
+	switch result {
+	case actionFailed:
 		a.restartCooldown = time.Now().Add(restartFailedCooldown)
-	} else {
+	case actionCompleted:
 		a.lastRestartAt = time.Now().Unix()
 	}
 	st := restartState{LastRestartAt: a.lastRestartAt, LastDailyDate: a.lastDailyDate}
@@ -837,6 +681,10 @@ func (a *App) performScheduledRestart(reason, dailyDate string) {
 	}
 	if err != nil {
 		a.addLog("error", "定时重启失败："+err.Error())
+		return
+	}
+	if result == actionInterrupted {
+		a.addLog("warning", "定时重启已停止旧内核，后续启动已取消")
 		return
 	}
 	a.addLog("info", "定时重启完成")
@@ -1057,17 +905,31 @@ func (e *Engine) proxyServerIPs() []string {
 
 // ApplyIptables 建立 nat 表转发链，将 LAN 的 TCP 流量重定向到 redir 端口。
 func (e *Engine) ApplyIptables() error {
+	_, err := e.applyIptablesFor(e.ticket())
+	return err
+}
+
+func (e *Engine) applyIptablesFor(ticket engineTicket) (engineAction, error) {
+	e.life.Lock()
+	defer e.life.Unlock()
+	return e.applyIptablesLocked(ticket)
+}
+
+func (e *Engine) applyIptablesLocked(ticket engineTicket) (engineAction, error) {
 	e.iptMu.Lock()
 	defer e.iptMu.Unlock()
 
-	// 拿锁后再检查：避免看门狗在 Stop 清理后又把规则加回来。
-	e.mu.Lock()
-	running := e.running
-	e.mu.Unlock()
-	if !running {
-		return nil
+	// life 保留本次规则写入的所有权，随后进入的 Stop 负责清理。
+	if !e.ready(ticket) {
+		return actionSkipped, nil
 	}
+	if err := e.writeIptablesLocked(); err != nil {
+		return actionFailed, err
+	}
+	return actionCompleted, nil
+}
 
+func (e *Engine) writeIptablesLocked() error {
 	if os.Getenv("MLCLASH_NO_IPTABLES") == "1" {
 		e.mu.Lock()
 		e.applied = true
@@ -1079,7 +941,7 @@ func (e *Engine) ApplyIptables() error {
 	// 升级到 3.0 后先清掉 2.x 的 MIHOMO 链，避免旧跳转继续劫持流量。
 	e.cleanupLegacyIptables()
 
-	s := e.app.settings
+	s := e.app.settingsSnapshot()
 	lanIf := s.LanIf
 	if lanIf == "" {
 		lanIf = "br0"

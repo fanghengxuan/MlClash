@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -164,7 +165,10 @@ func TestGeoIPReadyAndConfigOrder(t *testing.T) {
 		t.Fatalf("生成配置失败: %v", err)
 	}
 	rules := cfg["rules"].([]any)
-	want := []string{"GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT", "RULE-SET,cn-ip,DIRECT"}
+	want := []string{
+		"GEOSITE,cn,DIRECT", "GEOSITE,apple-cn,DIRECT", "GEOSITE,google-cn,DIRECT",
+		"GEOIP,CN,DIRECT", "RULE-SET,cn-ip,DIRECT",
+	}
 	if len(rules) < len(want) {
 		t.Fatalf("规则不足: %v", rules)
 	}
@@ -173,16 +177,20 @@ func TestGeoIPReadyAndConfigOrder(t *testing.T) {
 			t.Fatalf("规则顺序不对，第 %d 条应为 %s，实际 %v", i, w, rules)
 		}
 	}
+	if match := slices.Index(rules, "MATCH,"+groupMain); match < len(want) || match != len(rules)-1 {
+		t.Fatalf("主组 MATCH 应在国内直连规则之后并位于末尾：%v", rules)
+	}
 
 	// 关闭开关 -> 不应再生成 GEOIP 规则
 	a.mu.Lock()
 	a.settings.GeoIPEnable = false
 	a.mu.Unlock()
-	cfg2, _ := a.BuildConfig()
-	for _, r := range cfg2["rules"].([]any) {
-		if r == "GEOIP,CN,DIRECT" {
-			t.Fatal("开关关闭时不应生成 GEOIP 规则")
-		}
+	cfg2, err := a.BuildConfig()
+	if err != nil {
+		t.Fatalf("关闭 GEOIP 后生成配置失败: %v", err)
+	}
+	if slices.Contains(cfg2["rules"].([]any), "GEOIP,CN,DIRECT") {
+		t.Fatal("开关关闭时不应生成 GEOIP 规则")
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -40,6 +41,36 @@ func writeJSONAtomic(path string, v any) error {
 		return err
 	}
 	return writeFileAtomic(path, b, 0o600)
+}
+
+// stageMetadataJSON writes a private sibling of the destination. The janitor
+// can remove *.tmp files while an API request is preparing a save.
+func stageMetadataJSON(path string, v any) (string, error) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".stage-")
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := f.Write(b)
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(f.Name())
+		return "", errors.Join(writeErr, closeErr)
+	}
+	return f.Name(), nil
+}
+
+// replaceMetadataJSON keeps the caller's existing save point and error contract.
+func replaceMetadataJSON(path string, v any) error {
+	tmp, err := stageMetadataJSON(path, v)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	return os.Rename(tmp, path)
 }
 
 func writeFileAtomic(path string, b []byte, perm os.FileMode) error {

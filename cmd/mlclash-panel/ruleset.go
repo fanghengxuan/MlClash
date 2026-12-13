@@ -157,20 +157,41 @@ func parseCIDRList(b []byte) ([]string, error) {
 // UpdateRuleSet 下载并校验规则集，成功后原子替换并返回元信息。
 // sourceURL 为空时依次尝试内置镜像；显式指定则只试它。
 func (a *App) UpdateRuleSet(sourceURL string) (*RuleSetMeta, error) {
-	a.mu.RLock()
-	custom := strings.TrimSpace(a.settings.RuleSourceURL)
-	presetID := strings.TrimSpace(a.settings.RuleSourcePreset)
+	return a.updateRuleSetWith(settingsRuleSources(sourceURL, a.settingsSnapshot()))
+}
+
+func settingsRuleSources(sourceURL string, s Settings) []string {
+	custom := strings.TrimSpace(s.RuleSourceURL)
+	presetID := strings.TrimSpace(s.RuleSourcePreset)
 	if presetID == "" && custom == "" {
 		presetID = defaultRulePresetID
 	}
 	if custom != "" && presetID == "custom" {
 		presetID = ""
 	}
+	return resolveRuleCandidates(sourceURL, presetID, custom)
+}
+
+func (a *App) refreshCommittedRuleSource(version uint64, s Settings, ticket engineTicket) {
+	defer a.bgTasks.Done()
+	a.mu.RLock()
+	current := version == a.ruleSourceVersion
 	a.mu.RUnlock()
+	if !current {
+		return
+	}
 
-	candidates := resolveRuleCandidates(sourceURL, presetID, custom)
-
-	return a.updateRuleSetWith(candidates)
+	if _, err := a.updateRuleSetWith(settingsRuleSources("", s)); err != nil {
+		a.addLog("warning", "规则来源已切换，但下载失败："+err.Error())
+		return
+	}
+	// 切到国内直连时顺带补齐域名/可选 GEOIP 规则；失败只记日志，IP 规则仍可用。
+	_ = a.EnsureGeoSite(false)
+	if s.GeoIPEnable {
+		_ = a.EnsureGeoIP(false)
+	}
+	a.addLog("info", "规则来源已切换并重新下载完成")
+	_ = a.appReload(ticket)
 }
 
 // updateRuleSetWith 依次尝试给定来源，第一个通过校验的就落盘。
@@ -248,6 +269,7 @@ func (a *App) ruleScheduler() {
 	t := time.NewTicker(10 * time.Minute)
 	defer t.Stop()
 	for range t.C {
+		ticket := a.applyTicket()
 		changed := false
 		if a.ruleUpdateDue() {
 			if _, err := a.UpdateRuleSet(""); err != nil {
@@ -277,8 +299,8 @@ func (a *App) ruleScheduler() {
 				changed = true
 			}
 		}
-		if changed && a.engine.Running() {
-			_ = a.appReload()
+		if changed {
+			_ = a.appReload(ticket)
 		}
 	}
 }

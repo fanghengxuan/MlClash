@@ -169,6 +169,7 @@ func (a *App) handleKernelInfo(w http.ResponseWriter, r *http.Request) {
 
 // handleKernelUpload 接收上传的内核（原始 ELF 或 .gz），校验后替换并重启。
 func (a *App) handleKernelUpload(w http.ResponseWriter, r *http.Request) {
+	target := a.engine.maintenanceTarget()
 	a.kernelMu.Lock()
 	defer a.kernelMu.Unlock()
 
@@ -200,7 +201,7 @@ func (a *App) handleKernelUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, herr := a.installKernelBytes(payload, hdr.Filename)
+	res, herr := a.installKernelBytes(payload, hdr.Filename, target)
 	if herr != nil {
 		writeErr(w, herr.code, herr.msg)
 		return
@@ -235,7 +236,7 @@ type installError struct {
 
 // installKernelBytes 校验（ELF / -v / -t）并替换内核；失败不落盘，启动失败自动回滚。
 // 调用方需持有 a.kernelMu。
-func (a *App) installKernelBytes(payload []byte, label string) (*installResult, *installError) {
+func (a *App) installKernelBytes(payload []byte, label string, target *engineTicket) (*installResult, *installError) {
 	if err := inspectELF(payload); err != nil {
 		return nil, &installError{400, err.Error()}
 	}
@@ -266,24 +267,23 @@ func (a *App) installKernelBytes(payload []byte, label string) (*installResult, 
 	_ = removeIfExists(filepath.Join(a.dataDir, ".config.stamp"))
 
 	res := &installResult{OK: true, Version: ver}
-	wasRunning := a.engine.Running()
-	if wasRunning {
-		if err := a.engine.Restart(); err != nil {
-			a.addLog("error", "新内核启动失败，自动回滚："+err.Error())
-			if kb := a.loadBackupMeta(); kb != nil {
-				if err := replaceFile(kb.Path, a.mihomoPath); err == nil {
-					_ = a.engine.Restart()
-				}
+	result, recoveryTicket, err := a.engine.restartForMaintenance(target)
+	switch result {
+	case actionFailed:
+		a.addLog("error", "新内核启动失败，自动回滚："+err.Error())
+		if kb := a.loadBackupMeta(); kb != nil {
+			if err := replaceFile(kb.Path, a.mihomoPath); err == nil {
+				_, _ = a.engine.recoverForMaintenance(recoveryTicket)
 			}
-			res.OK = false
-			res.RolledBack = true
-			res.Error = "新内核已通过校验，但启动失败，已回滚旧版本：" + err.Error()
-			res.Message = "启动失败，已回滚"
-			return res, nil
 		}
+		res.OK = false
+		res.RolledBack = true
+		res.Error = "新内核已通过校验，但启动失败，已回滚旧版本：" + err.Error()
+		res.Message = "启动失败，已回滚"
+	case actionCompleted:
 		res.Restarted = true
 		res.Message = "内核已更新并重启"
-	} else {
+	default:
 		res.Message = "内核已更新"
 	}
 	_ = label
@@ -344,6 +344,7 @@ func (a *App) backupCurrentKernel() *kernelBackup {
 }
 
 func (a *App) handleKernelRollback(w http.ResponseWriter, r *http.Request) {
+	target := a.engine.maintenanceTarget()
 	a.kernelMu.Lock()
 	defer a.kernelMu.Unlock()
 
@@ -368,18 +369,16 @@ func (a *App) handleKernelRollback(w http.ResponseWriter, r *http.Request) {
 	_ = os.Chmod(a.mihomoPath, 0o755)
 	_ = removeIfExists(filepath.Join(a.dataDir, ".config.stamp"))
 
-	wasRunning := a.engine.Running()
-	if wasRunning {
-		if err := a.engine.Restart(); err != nil {
-			writeErr(w, 500, "回滚后内核启动失败："+err.Error())
-			return
-		}
+	result, _, err := a.engine.restartForMaintenance(target)
+	if err != nil {
+		writeErr(w, 500, "回滚后内核启动失败："+err.Error())
+		return
 	}
 	a.addLog("info", "内核已回滚："+kb.Version)
 	writeJSON(w, 200, map[string]any{
 		"ok":        true,
 		"message":   "已回滚到 " + kb.Version,
-		"restarted": wasRunning,
+		"restarted": result == actionCompleted,
 		"kernel":    a.currentKernelInfo(),
 	})
 }

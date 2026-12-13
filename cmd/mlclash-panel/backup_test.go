@@ -102,6 +102,31 @@ func TestRestoreRejectsForeignBundle(t *testing.T) {
 	t.Log("✓ 非法备份被拒绝，旧版备份可恢复")
 }
 
+func TestRestoreBackupControlDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		port        int
+		secret      string
+	}{
+		{"missing keys", `{}`, 9090, "current"},
+		{"zero port and blank secret", `{"apiPort":0,"clashSecret":" "}`, 17920, "current"},
+		{"explicit values", `{"apiPort":17921,"clashSecret":"restored"}`, 17921, "restored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newBackendTestApp(t)
+			a.settings.APIPort = 17920
+			a.settings.ClashSecret = "current"
+			client := a.clash
+			if err := a.restoreBackup(&BackupBundle{Kind: legacyBackupKind, Format: 1, Settings: json.RawMessage(tc.input)}); err != nil {
+				t.Fatal(err)
+			}
+			if a.settings.APIPort != tc.port || a.settings.ClashSecret != tc.secret || !a.settings.AutoStart || !a.settings.AllowLan || a.clash != client {
+				t.Fatalf("恢复控制端口/密钥、旧默认值或客户端兼容行为不符")
+			}
+		})
+	}
+}
+
 func mustRead(t *testing.T, path string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(path)

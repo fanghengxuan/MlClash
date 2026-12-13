@@ -158,10 +158,10 @@ func TestPresetUpdateUsesMirrors(t *testing.T) {
 
 // 换规则来源时应当立刻重新下载，而不是只保存设置
 func TestRuleSourceChangeTriggersFetch(t *testing.T) {
-	hits := make(chan struct{}, 4)
+	hits := make(chan string, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
-		case hits <- struct{}{}:
+		case hits <- r.URL.Path:
 		default:
 		}
 		var b strings.Builder
@@ -172,9 +172,18 @@ func TestRuleSourceChangeTriggersFetch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	a := newTestApp(t)
+	a := newBackendTestApp(t)
+	if err := os.WriteFile(a.geoSitePath(), make([]byte, geoSiteMinBytes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.geoSiteStampPath(), []byte(fileSignature(a.geoSitePath())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := a.settings
+	old.RuleSourcePreset, old.RuleSourceURL = "custom", srv.URL+"/previous"
+	version := a.ruleSourceVersion
 	// 初始为默认预设，PUT 改成自定义来源 → 应检测到变化并重新下载
-	body := `{"ruleSourcePreset":"custom","ruleSourceURL":"` + srv.URL + `"}`
+	body := `{"ruleSourcePreset":"custom","ruleSourceURL":"` + srv.URL + `/current"}`
 	req := httptest.NewRequest("PUT", "/api/settings", strings.NewReader(body))
 	rec := httptest.NewRecorder()
 	a.handlePutSettings(rec, req)
@@ -183,10 +192,83 @@ func TestRuleSourceChangeTriggersFetch(t *testing.T) {
 	}
 
 	select {
-	case <-hits:
+	case path := <-hits:
+		if path != "/current" {
+			t.Fatalf("错误的切源请求 %s", path)
+		}
 		a.bgTasks.Wait() // 等异步下载真正写完，避免和 TempDir 清理冲突
-		t.Log("✓ 切换规则来源后立即重新下载")
 	case <-time.After(5 * time.Second):
 		t.Fatal("切换规则来源后没有触发下载")
+	}
+	a.bgTasks.Add(1)
+	a.refreshCommittedRuleSource(version, old, a.applyTicket())
+	select {
+	case path := <-hits:
+		t.Fatalf("已被后续提交替换的切源请求仍在下载 %s", path)
+	default:
+	}
+	var meta RuleSetMeta
+	if err := readJSON(a.ruleMetaPath(), &meta); err != nil || meta.Source != srv.URL+"/current" {
+		t.Fatalf("切源未写入已提交的来源 %q, %v", meta.Source, err)
+	}
+}
+
+func TestCommittedRuleSourceKeepsOriginalReloadTicket(t *testing.T) {
+	a, starts := setupFakeEngine(t)
+	a.settings.RulePreset = "cn-direct"
+	a.subs = []Sub{{ID: "s_test", Name: "本地", Enabled: true}}
+	writeEngineFixture(t, a, "providers/s_test.json", `{"proxies":[]}`)
+	writeGeoFile(t, a, geoSiteMinBytes)
+	writeEngineFixture(t, a, geoSiteStampName, fileSignature(a.geoSitePath()))
+	if err := a.engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	old := a.applyTicket()
+	var body strings.Builder
+	for i := 0; i < 600; i++ {
+		fmt.Fprintf(&body, "10.%d.%d.0/24\n", i/256, i%256)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		_, _ = io.WriteString(w, body.String())
+	}))
+	defer srv.Close()
+	defer a.bgTasks.Wait()
+	defer func() {
+		if !waitClosed(release, 0) {
+			close(release)
+		}
+	}()
+	patch := fmt.Sprintf(`{"ruleSourcePreset":"custom","ruleSourceURL":%q}`, srv.URL)
+	putMetadata(t, a.handlePutSettings, "/api/settings", "", patch, 200)
+	if !waitClosed(entered, 3*time.Second) {
+		t.Fatal("切源下载未开始")
+	}
+	if err := a.engine.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if current := a.applyTicket(); current.gen != old.gen+1 || current.stopSeq == old.stopSeq {
+		t.Fatalf("预期显式 Stop 后有另一个就绪代：旧 %v，新 %v", old, current)
+	}
+	close(release)
+	a.bgTasks.Wait()
+	if meta := a.loadRuleMeta(); meta.Source != srv.URL || meta.Count != 600 {
+		t.Fatalf("已获准的下载应沿用原落盘步骤：%+v", meta)
+	}
+	reloads := filepath.Join(a.dataDir, "reloads.log")
+	if fileExists(reloads) || countFixtureLines(t, starts, "started") != 2 || !engineWanted(a.dataDir) {
+		t.Fatal("旧切源任务越过 Stop 应用到新代，或破坏了新代的 wanted")
+	}
+	// 证明有可应用的新配置，防止空操作让旧票据检查误通过。
+	if err := a.appReload(a.applyTicket()); err != nil {
+		t.Fatal(err)
+	}
+	if countFixtureLines(t, reloads, "started") != 1 {
+		t.Fatal("当前代未能应用刚落盘的规则")
 	}
 }

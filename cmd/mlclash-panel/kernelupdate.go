@@ -277,6 +277,7 @@ func sameVersion(current, latest string) bool {
 
 // handleKernelUpdate 在线安装最新 slim 内核：POST /api/kernel/update
 func (a *App) handleKernelUpdate(w http.ResponseWriter, r *http.Request) {
+	target := a.engine.maintenanceTarget()
 	a.kernelMu.Lock()
 	defer a.kernelMu.Unlock()
 
@@ -333,7 +334,7 @@ func (a *App) handleKernelUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.progPct("kernel", assetName, "install", "写入并重启内核…", 96, false, false)
-	res, ierr := a.installKernelBytes(payload, assetName)
+	res, ierr := a.installKernelBytes(payload, assetName, target)
 	if ierr != nil {
 		writeErr(w, ierr.code, ierr.msg)
 		return

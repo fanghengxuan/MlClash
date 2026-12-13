@@ -40,6 +40,13 @@ func newBackendTestApp(t *testing.T) *App {
 	return a
 }
 
+// setReadyTestCore lets a backend test supply its own controller responses.
+func setReadyTestCore(e *Engine) {
+	e.running = true
+	e.wanted = true
+	e.core = &workingCore{ready: true, done: make(chan struct{})}
+}
+
 // testRoutes 只注册本次改动涉及的路由，顺便验证路由 pattern 合法。
 func testRoutes(a *App) *http.ServeMux {
 	mux := http.NewServeMux()
@@ -735,16 +742,21 @@ func TestNextRestartAt(t *testing.T) {
 func TestCheckScheduledRestart(t *testing.T) {
 	t.Setenv("MLCLASH_NO_IPTABLES", "1") // 测试环境不要真的碰防火墙
 
-	a := newBackendTestApp(t)
-	a.engine.running = true // 只让 Running() 为真，调度器才会继续检查
+	newScheduledTestApp := func() *App {
+		a := newBackendTestApp(t)
+		a.settings.AutoStart = false // 定时重启使用自己的开关。
+		a.engine.wanted = true
+		a.engine.core = &workingCore{ready: true, done: make(chan struct{})}
+		return a
+	}
+	a := newScheduledTestApp()
 	oldRestart := restartEngine
-	restartEngine = func(*Engine) error { return nil } // 调度测试不启动真实内核
+	restartEngine = func(*Engine, runRequest) (engineAction, error) { return actionCompleted, nil }
 	t.Cleanup(func() { restartEngine = oldRestart })
 	now := time.Date(2026, 10, 28, 5, 0, 0, 0, time.Local)
 
 	// 「启用定时重启」是总开关：关闭后固定时刻也不应该触发。
-	off := newBackendTestApp(t)
-	off.engine.running = true
+	off := newScheduledTestApp()
 	off.settings.AutoRestart = false
 	off.settings.RestartAt = "04:30"
 	off.checkScheduledRestart(now)
@@ -792,8 +804,7 @@ func TestCheckScheduledRestart(t *testing.T) {
 	}
 
 	// 周期重启：未到间隔不触发，超过间隔才执行
-	b := newBackendTestApp(t)
-	b.engine.running = true
+	b := newScheduledTestApp()
 	b.settings.AutoRestart = true
 	b.settings.RestartEveryHours = 1
 

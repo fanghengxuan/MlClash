@@ -108,7 +108,10 @@ func (a *App) validateAntiAd() error {
 func (a *App) EnsureAntiAd(force bool) error {
 	a.antiAdMu.Lock()
 	defer a.antiAdMu.Unlock()
+	return a.ensureAntiAdLocked(force)
+}
 
+func (a *App) ensureAntiAdLocked(force bool) error {
 	path := a.antiAdPath()
 	fi, statErr := os.Stat(path)
 	hasFile := statErr == nil && !fi.IsDir() && fi.Size() >= antiAdMinBytes && fi.Size() <= antiAdMaxBytes
@@ -181,36 +184,9 @@ func (a *App) EnsureAntiAd(force bool) error {
 	return fmt.Errorf("增强广告规则%s", msg)
 }
 
-// ensureAntiAdAsync 在后台补齐 anti-AD 规则，完成后热重载让 RULE-SET 生效。
-func (a *App) ensureAntiAdAsync() {
-	if a.antiAdReady() {
-		return
-	}
-	a.bgTasks.Add(1)
-	safeGo("anti-ad-init", func() {
-		defer a.bgTasks.Done()
-		if err := a.EnsureAntiAd(false); err != nil {
-			a.addLog("warning", "增强广告规则初始化失败："+err.Error())
-			return
-		}
-		if a.engine == nil {
-			return
-		}
-		deadline := time.Now().Add(30 * time.Second)
-		for time.Now().Before(deadline) {
-			if !a.engine.Running() {
-				return
-			}
-			if _, err := a.clash.Version(); err == nil {
-				if err := a.engine.Reload(); err != nil {
-					a.addLog("warning", "增强广告规则已就绪，但热重载失败："+err.Error())
-				}
-				return
-			}
-			time.Sleep(2 * time.Second)
-		}
-		a.addLog("warning", "增强广告规则已就绪，但内核 30 秒内未就绪，暂未热重载")
-	})
+// ensureAntiAdAsync 在后台补齐 anti-AD 规则，完成后向申请代提交重载。
+func (a *App) ensureAntiAdAsync(ticket engineTicket) {
+	a.ensureRuleResourceAsync(ticket, ruleAntiAd, "anti-ad-init", "增强广告规则", &a.antiAdMu, a.ensureAntiAdLocked)
 }
 
 // antiAdDue 与规则集共用自动更新开关与间隔。

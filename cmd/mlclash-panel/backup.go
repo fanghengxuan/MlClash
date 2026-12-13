@@ -63,6 +63,7 @@ func (a *App) buildBackup() (*BackupBundle, error) {
 
 // restoreBackup 覆盖设置与订阅，并把节点文件写回，随后热重载内核。
 func (a *App) restoreBackup(b *BackupBundle) error {
+	ticket := a.applyTicket()
 	if b == nil || (b.Kind != backupKind && b.Kind != legacyBackupKind) {
 		return fmt.Errorf("不是本插件导出的备份文件")
 	}
@@ -76,11 +77,14 @@ func (a *App) restoreBackup(b *BackupBundle) error {
 			return fmt.Errorf("备份里的 settings 不是合法 JSON：%v", err)
 		}
 	}
-	if s.APIPort == 0 {
-		s.APIPort = a.settings.APIPort
-	}
-	if strings.TrimSpace(s.ClashSecret) == "" {
-		s.ClashSecret = a.settings.ClashSecret
+	if s.APIPort == 0 || strings.TrimSpace(s.ClashSecret) == "" {
+		current := a.settingsSnapshot()
+		if s.APIPort == 0 {
+			s.APIPort = current.APIPort
+		}
+		if strings.TrimSpace(s.ClashSecret) == "" {
+			s.ClashSecret = current.ClashSecret
+		}
 	}
 
 	subs := make([]Sub, 0, len(b.Subs))
@@ -102,22 +106,22 @@ func (a *App) restoreBackup(b *BackupBundle) error {
 	a.subMu.Lock()
 	a.mu.Lock()
 	oldPassword := a.settings.PanelPassword
-	a.settings = s
+	a.publishSettingsLocked(s)
 	a.subs = subs
+	a.resetSubSourcesLocked()
+	a.subsVersion++
 	err := a.saveSettings()
 	if err == nil {
 		err = a.saveSubsLocked()
+	}
+	// 只在两个旧保存步骤都成功后失效会话，与设置保存共享提交顺序。
+	if err == nil && oldPassword != s.PanelPassword {
+		a.session = ""
 	}
 	a.mu.Unlock()
 	a.subMu.Unlock()
 	if err != nil {
 		return err
-	}
-	// 备份里的密码可能和当前不同：旧会话不能继续沿用。
-	if oldPassword != s.PanelPassword {
-		a.sessionMu.Lock()
-		a.session = ""
-		a.sessionMu.Unlock()
 	}
 
 	for id, content := range b.Providers {
@@ -139,12 +143,9 @@ func (a *App) restoreBackup(b *BackupBundle) error {
 
 	a.addLog("info", fmt.Sprintf("已从备份恢复：%d 个订阅、%d 份节点文件", len(subs), len(b.Providers)))
 	if s.AdBlock && !a.antiAdReady() {
-		a.ensureAntiAdAsync()
+		a.ensureAntiAdAsync(ticket)
 	}
-	if a.engine.Running() {
-		return a.appReload()
-	}
-	return nil
+	return a.appReload(ticket)
 }
 
 // handleBackup 导出：GET /api/backup

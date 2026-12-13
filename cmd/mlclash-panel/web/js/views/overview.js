@@ -45,14 +45,6 @@
     return '';
   }
 
-  function exitText(e) {
-    if (!e || !e.ip) return '—';
-    var s = e.ip;
-    if (e.countryCode) s += ' ' + e.countryCode;
-    if (e.kind) s += ' · ' + e.kind;
-    return s;
-  }
-
   // 统计 tile 宽度有限：超过 24 小时用「天+时」，两位小时省略分钟，避免移动端省略号。
   function uptimeText(sec) {
     var s = Math.max(0, Math.floor(Number(sec) || 0));
@@ -173,8 +165,6 @@
           '<div class="card-head"><h2>网络身份</h2><span class="spacer"></span><button class="link-btn" type="button" data-ov="ipqCheck">检测质量</button></div>' +
           '<div class="kv-list">' +
             '<div class="kv-row"><span class="k">局域网</span><span class="v mono" data-ov="vLan">—</span></div>' +
-            '<div class="kv-row"><span class="k">出口</span><span class="v mono" data-ov="vProxy">—</span></div>' +
-            '<div class="kv-row"><span class="k">直连</span><span class="v mono" data-ov="vDirect">—</span></div>' +
             '<div class="kv-row"><span class="k">质量</span><span class="v" data-ov="vQuality">未检测</span></div>' +
           '</div>' +
         '</section>' +
@@ -217,8 +207,6 @@
       netCard: root.querySelector('[data-ov="netCard"]'),
       ipqCheck: root.querySelector('[data-ov="ipqCheck"]'),
       vLan: root.querySelector('[data-ov="vLan"]'),
-      vProxy: root.querySelector('[data-ov="vProxy"]'),
-      vDirect: root.querySelector('[data-ov="vDirect"]'),
       vQuality: root.querySelector('[data-ov="vQuality"]'),
       reachList: root.querySelector('[data-ov="reachList"]'),
       reachRefresh: root.querySelector('[data-ov="reachRefresh"]'),
@@ -524,18 +512,9 @@
   }
 
   function renderNet(st, running) {
-    var intranet = st.intranet || {};
     var lan = panelAddress(st) || '—';
     setText(refs.vLan, lan);
     refs.vLan.title = lan;
-
-    var info = st.netinfo || {};
-    var proxy = running ? exitText(info.proxy) : '—';
-    var direct = running ? exitText(info.direct) : '—';
-    setText(refs.vProxy, proxy);
-    refs.vProxy.title = proxy;
-    setText(refs.vDirect, direct);
-    refs.vDirect.title = direct;
 
     var q = qualityText(running ? st.ipq : null);
     setText(refs.vQuality, q.text);

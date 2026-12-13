@@ -1,11 +1,43 @@
 package main
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"testing"
 )
+
+func TestQualityPortPreferenceLoadsWithoutPublishing(t *testing.T) {
+	a := newBackendTestApp(t)
+	a.settings.MixedPort, a.settings.RedirPort, a.settings.APIPort = 17919, 17929, 17939
+	const preferred = 17949
+	if err := os.WriteFile(a.qualityPortPath(), []byte("17949\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.loadQualityPort()
+	if a.qualityPortNum != preferred || a.qualityPortCandidate(a.settingsSnapshot()) != preferred {
+		t.Fatal("有效的旧偏好端口未被复用")
+	}
+	a.engine.running = true
+	if !a.canScanQualityPort() {
+		t.Fatal("稳定端口下旧扫描应可继续")
+	}
+	req, err := http.NewRequest("GET", "https://example.invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := a.qualityClient().Transport.(*http.Transport).Proxy(req)
+	if err != nil || proxy == nil || proxy.String() != "http://127.0.0.1:17949" {
+		t.Fatalf("旧扫描没有使用进程内首选端口 %v %v", proxy, err)
+	}
+	a.engine.running = false
+	a.settings.MixedPort = preferred
+	a.loadQualityPort()
+	if !qualityPortFits(a.qualityPortNum, a.settingsSnapshot()) || string(mustRead(t, a.qualityPortPath())) != "17949\n" {
+		t.Fatal("初始化候选不应覆盖旧偏好文件")
+	}
+}
 
 // newLiteApp 只覆盖这些测试需要的字段；它们不启动内核，不该被集成测试的
 // mihomo 依赖跳过。
@@ -120,7 +152,7 @@ func TestBuildConfigQualityWiring(t *testing.T) {
 		t.Fatalf("应生成一个质量检测 listener：%v", cfg["listeners"])
 	}
 	l := listeners[0].(map[string]any)
-	if l["proxy"] != groupQuality || l["port"] != a.qualityPort() {
+	if l["proxy"] != groupQuality || l["port"] != a.qualityPortCandidate(a.settingsSnapshot()) {
 		t.Errorf("listener 配置不对：%v", l)
 	}
 

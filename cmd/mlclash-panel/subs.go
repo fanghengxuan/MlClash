@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -50,7 +51,7 @@ const userAgent = "clash.meta/1.19.33"
 
 func (a *App) loadSubs() {
 	var subs []Sub
-	_ = readJSON(filepath.Join(a.dataDir, "subs.json"), &subs)
+	_ = readJSON(a.subsPath(), &subs)
 	for i := range subs {
 		if subs[i].Status == "" {
 			subs[i].Status = "never"
@@ -58,11 +59,33 @@ func (a *App) loadSubs() {
 	}
 	a.mu.Lock()
 	a.subs = subs
+	a.resetSubSourcesLocked()
+	a.subsVersion++
 	a.mu.Unlock()
 }
 
+func (a *App) subsPath() string { return filepath.Join(a.dataDir, "subs.json") }
+
+func (a *App) resetSubSourcesLocked() {
+	a.subSourceClock++
+	a.subSourceVersions = make(map[string]uint64, len(a.subs))
+	for _, sub := range a.subs {
+		a.subSourceVersions[sub.ID] = a.subSourceClock
+	}
+}
+
+func (a *App) noteSubSourceLocked(id string) {
+	if a.subSourceVersions == nil {
+		a.subSourceVersions = make(map[string]uint64)
+	}
+	a.subSourceClock++
+	a.subSourceVersions[id] = a.subSourceClock
+}
+
 func (a *App) saveSubsLocked() error {
-	return writeJSONAtomic(filepath.Join(a.dataDir, "subs.json"), a.subs)
+	// Legacy callers already changed a.subs, even when their save fails.
+	a.subsVersion++
+	return replaceMetadataJSON(a.subsPath(), a.subs)
 }
 
 func (a *App) providerPath(id string) string {
@@ -84,6 +107,121 @@ func (a *App) findSub(id string) (*Sub, int) {
 		}
 	}
 	return nil, -1
+}
+
+type subPatch struct {
+	Name          *string `json:"name"`
+	URL           *string `json:"url"`
+	Interval      *int    `json:"interval"`
+	Enabled       *bool   `json:"enabled"`
+	IncludeFilter *string `json:"includeFilter"`
+	ExcludeFilter *string `json:"excludeFilter"`
+}
+
+// applySubPatchLocked validates against the current names and changes only the candidate.
+func (a *App) applySubPatchLocked(sub *Sub, patch subPatch) error {
+	if patch.Name != nil {
+		if name := strings.TrimSpace(*patch.Name); name != "" {
+			if a.subNameExists(name, sub.ID) {
+				return fmt.Errorf("订阅名称「%s」已存在，请换一个", name)
+			}
+			sub.Name = name
+		}
+	}
+	if patch.URL != nil {
+		nu := strings.TrimSpace(*patch.URL)
+		// 前端编辑时可能把脱敏后的 *** 回传：视为未修改，避免把订阅地址写坏。
+		if nu != "" && !strings.Contains(nu, "***") {
+			if u, err := url.Parse(nu); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+				return errors.New("订阅地址必须是 http/https 链接")
+			}
+			sub.URL = nu
+		}
+	}
+	if patch.Interval != nil {
+		sub.Interval = max(0, *patch.Interval)
+	}
+	if patch.Enabled != nil {
+		sub.Enabled = *patch.Enabled
+	}
+	if patch.IncludeFilter != nil {
+		sub.IncludeFilter = strings.TrimSpace(*patch.IncludeFilter)
+	}
+	if patch.ExcludeFilter != nil {
+		sub.ExcludeFilter = strings.TrimSpace(*patch.ExcludeFilter)
+	}
+	return nil
+}
+
+func (a *App) updateSub(ctx context.Context, id string, patch subPatch, stage func(string, any) (string, error)) (int, error) {
+	var sourceVersion uint64
+	for first := true; ; first = false {
+		a.mu.Lock()
+		sub, idx := a.findSub(id)
+		if sub == nil {
+			a.mu.Unlock()
+			return http.StatusNotFound, errors.New("订阅不存在")
+		}
+		if !first && a.subSourceVersions[id] != sourceVersion {
+			a.mu.Unlock()
+			return http.StatusInternalServerError, errors.New("订阅来源已变更，请重新打开编辑")
+		}
+		candidate := *sub
+		if err := a.applySubPatchLocked(&candidate, patch); err != nil {
+			a.mu.Unlock()
+			return http.StatusBadRequest, err
+		}
+		if first {
+			if candidate.URL != sub.URL {
+				// 换链维持原有提交点：先改内存，在后续刷新合并时保存。
+				*sub = candidate
+				a.noteSubSourceLocked(id)
+				a.subsVersion++
+				a.mu.Unlock()
+				if err := a.refreshSubByID(id); err != nil {
+					return http.StatusInternalServerError, err
+				}
+				return http.StatusOK, nil
+			}
+			// An echoed URL had no change intent. Retry only the editable metadata.
+			patch.URL = nil
+			sourceVersion = a.subSourceVersions[id]
+		}
+		subs := slices.Clone(a.subs)
+		version := a.subsVersion
+		a.mu.Unlock()
+		subs[idx] = candidate
+
+		tmp, err := stage(a.subsPath(), subs)
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+		a.mu.Lock()
+		committed, err := a.commitSubsCandidateLocked(tmp, subs, version)
+		a.mu.Unlock()
+		_ = os.Remove(tmp)
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+		if committed {
+			return http.StatusOK, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return http.StatusInternalServerError, err
+		}
+	}
+}
+
+func (a *App) commitSubsCandidateLocked(tmp string, subs []Sub, version uint64) (bool, error) {
+	if version != a.subsVersion {
+		return false, nil
+	}
+	if err := os.Rename(tmp, a.subsPath()); err != nil {
+		return false, err
+	}
+	a.subs = subs
+	a.subsVersion++
+	return true, nil
 }
 
 // fetchSub 拉取并解析订阅；成功时把 provider 文件写入磁盘。
@@ -273,15 +411,14 @@ func (a *App) refreshDueSubs() {
 		if !subUpdateDue(s, interval, now) {
 			continue
 		}
+		ticket := a.applyTicket()
 		err := a.refreshSubByID(s.ID)
 		if err != nil {
 			a.addLog("warning", fmt.Sprintf("订阅 %s 自动更新失败：%v", s.Name, err))
 			continue
 		}
 		a.addLog("info", fmt.Sprintf("订阅 %s 已自动更新", s.Name))
-		if a.engine.Running() {
-			_ = a.engine.Reload()
-		}
+		_ = a.appReload(ticket)
 	}
 }
 

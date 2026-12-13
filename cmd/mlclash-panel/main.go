@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -36,9 +37,15 @@ type App struct {
 	settings  Settings
 	subs      []Sub
 	startedAt time.Time
+	// 在 mu 内递增，包括保留旧错误语义的复合入口对内存所做的修改。
+	settingsVersion   uint64
+	subsVersion       uint64
+	ruleSourceVersion uint64
+	// Only subscription source changes and replacements advance these identities.
+	subSourceClock    uint64
+	subSourceVersions map[string]uint64
 
-	sessionMu sync.Mutex
-	session   string // 登录成功后下发的 cookie 值；密码为空时不启用鉴权
+	session string // 与 PanelPassword 一起由 mu 保护
 
 	mihomoPath string
 	engine     *Engine
@@ -84,8 +91,7 @@ type App struct {
 	qualityTimer   *time.Timer
 	qualityBusy    bool
 	qualityPending bool
-	qualityPortMu  sync.Mutex
-	qualityPortNum int
+	qualityPortNum int // initialized before serving requests
 
 	// 定时重启的进度（持久化在 dataDir/restart.json）
 	restartMu       sync.Mutex
@@ -127,14 +133,15 @@ func main() {
 	app.hub = NewHub(app)
 	app.samples = newSampler(app)
 	app.ensureRuleSet()
-	// 后台补齐 geosite.dat；首次安装时先按 IP 规则启动，下载校验完成后自动热重载。
-	app.ensureGeoSiteAsync()
+	bootTicket := app.engine.ticket()
+	// 后台补齐 geosite.dat，启动构建遗漏的新资源可交给当前就绪代。
+	app.ensureGeoSiteAsync(bootTicket)
 	// 可选增强广告规则：仅在用户开启时后台补齐。
 	if app.settings.AdBlock {
-		app.ensureAntiAdAsync()
+		app.ensureAntiAdAsync(bootTicket)
 	}
 	// GEOIP,CN 是可选开关，开启但数据库缺失时后台补齐。
-	app.ensureGeoIPAsync()
+	app.ensureGeoIPAsync(bootTicket)
 
 	if err := app.engine.Prepare(); err != nil {
 		log.Printf("引擎准备失败: %v", err)
@@ -142,10 +149,13 @@ func main() {
 
 	// 自启：面板被 init.d 拉起时，若引擎此前处于启用状态则自动恢复
 	panicLogDir = app.dataDir
+	app.engine.startWatchdog()
 	if app.settings.AutoStart && engineWanted(app.dataDir) {
 		safeGo("auto-start-engine", func() {
-			time.Sleep(2 * time.Second)
-			if err := app.engine.Start(); err != nil {
+			if waitClosed(app.engine.stopWatch, 2*time.Second) {
+				return
+			}
+			if _, err := app.engine.bootFor(bootTicket); err != nil {
 				log.Printf("自动启动引擎失败: %v", err)
 			}
 		})
@@ -199,8 +209,9 @@ func main() {
 	<-sig
 	log.Print("收到退出信号，停止引擎…")
 	// 保留 enabled 标记：面板被 ctl.sh restart 或系统服务拉起后要能自动恢复引擎。
-	app.engine.Shutdown()
-	_ = app.engine.ClearIptables()
+	if err := app.engine.Shutdown(); err != nil {
+		log.Printf("停止引擎失败: %v", err)
+	}
 }
 
 // safeGo 跑一个一次性后台任务；panic 时记录堆栈但不让面板退出。
@@ -344,13 +355,25 @@ func engineWanted(dir string) bool {
 	return err == nil && strings.TrimSpace(string(b)) == "1"
 }
 
-func setEngineWanted(dir string, on bool) {
+func setEngineWanted(dir string, on bool) error {
 	p := filepath.Join(dir, "enabled")
-	if on {
-		_ = os.WriteFile(p, []byte("1"), 0o644)
-		return
+	if !on {
+		err := os.Remove(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
-	_ = os.Remove(p)
+	f, err := os.CreateTemp(dir, ".enabled-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.WriteString("1")
+	if err := errors.Join(writeErr, f.Chmod(0o644), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), p)
 }
 
 // withAuth 面板密码鉴权；密码为空时全部放行（仅建议在内网使用）。
@@ -358,6 +381,7 @@ func (a *App) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.mu.RLock()
 		pwd := a.settings.PanelPassword
+		session := a.session
 		a.mu.RUnlock()
 		if pwd == "" {
 			next.ServeHTTP(w, r)
@@ -374,14 +398,9 @@ func (a *App) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if c, err := r.Cookie("mmp_token"); err == nil {
-			a.sessionMu.Lock()
-			ok := c.Value != "" && c.Value == a.session
-			a.sessionMu.Unlock()
-			if ok {
-				next.ServeHTTP(w, r)
-				return
-			}
+		if c, err := r.Cookie("mmp_token"); err == nil && c.Value != "" && c.Value == session {
+			next.ServeHTTP(w, r)
+			return
 		}
 		writeErr(w, http.StatusUnauthorized, "未登录")
 	})

@@ -19,18 +19,28 @@ func (a *App) ruleProviderPath() string {
 }
 func (a *App) logPath() string       { return filepath.Join(a.dataDir, "logs", "mihomo.log") }
 func (a *App) mihomoAPIPath() string { return "127.0.0.1:9090" }
-func (a *App) enabledSubsLocked() []Sub {
-	var out []Sub
-	for _, s := range a.subs {
-		if !s.Enabled {
-			continue
+
+type configSub struct {
+	id, name, includeFilter, excludeFilter string
+	enabled                                bool
+}
+
+type configSnapshot struct {
+	settings Settings
+	subs     []configSub
+}
+
+func (a *App) snapshotConfig() configSnapshot {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	snapshot := configSnapshot{settings: a.settings, subs: make([]configSub, len(a.subs))}
+	for i, s := range a.subs {
+		snapshot.subs[i] = configSub{
+			id: s.ID, name: s.Name, enabled: s.Enabled,
+			includeFilter: s.IncludeFilter, excludeFilter: s.ExcludeFilter,
 		}
-		if !fileExists(a.providerPath(s.ID)) {
-			continue
-		}
-		out = append(out, s)
 	}
-	return out
+	return snapshot
 }
 
 // ensureRuleProviderYAML 把纯文本 chnroute.txt 转成 mihomo 期望的 YAML payload 格式。
@@ -103,15 +113,64 @@ func (a *App) ensureRuleSet() {
 
 // BuildConfig 依据订阅与设置生成 mihomo 配置。
 func (a *App) BuildConfig() (map[string]any, error) {
-	s := a.settings
-	if len(a.subs) == 0 {
-		return nil, errors.New("还没有订阅，请先添加订阅")
-	}
-	enabled := a.enabledSubsLocked()
-	if len(enabled) == 0 {
-		return nil, errors.New("没有可用的订阅节点，请先更新订阅")
-	}
+	return a.buildConfig(a.snapshotConfig())
+}
 
+type configProvider struct {
+	configSub
+	path string
+}
+
+type configDependencies struct {
+	providers   []configProvider
+	qualityPort int
+	autoExclude string
+	antiAdPath  string
+	geoSite     bool
+	geoIP       bool
+	cnIPPath    string
+}
+
+func (a *App) prepareConfig(input configSnapshot) (configDependencies, error) {
+	var deps configDependencies
+	if len(input.subs) == 0 {
+		return deps, errors.New("还没有订阅，请先添加订阅")
+	}
+	for _, sub := range input.subs {
+		if sub.enabled {
+			if path := a.providerPath(sub.id); fileExists(path) {
+				deps.providers = append(deps.providers, configProvider{sub, path})
+			}
+		}
+	}
+	if len(deps.providers) == 0 {
+		return deps, errors.New("没有可用的订阅节点，请先更新订阅")
+	}
+	s := input.settings
+	deps.autoExclude = a.autoExcludeFilter()
+	deps.qualityPort = a.qualityPortCandidate(s)
+	withAds := s.Mode == "rule" && s.AdBlock
+	withCN := s.RulePreset == "cn-direct"
+	if withAds && a.antiAdReady() {
+		deps.antiAdPath = a.antiAdPath()
+	}
+	deps.geoSite = (withAds || withCN) && a.geoSiteReady()
+	deps.geoIP = withCN && s.GeoIPEnable && a.geoIPReady()
+	if withCN && a.ensureRuleProviderYAML() {
+		deps.cnIPPath = a.ruleProviderPath()
+	}
+	return deps, nil
+}
+
+func (a *App) buildConfig(input configSnapshot) (map[string]any, error) {
+	deps, err := a.prepareConfig(input)
+	if err != nil {
+		return nil, err
+	}
+	return buildConfig(input.settings, deps), nil
+}
+
+func buildConfig(s Settings, deps configDependencies) map[string]any {
 	cfg := map[string]any{
 		"mixed-port":          s.MixedPort,
 		"redir-port":          s.RedirPort,
@@ -159,27 +218,27 @@ func (a *App) BuildConfig() (map[string]any, error) {
 	providers := map[string]any{}
 	var useIDs []string
 	var subGroups []any
-	for _, sub := range enabled {
-		id := sub.ID
+	for _, sub := range deps.providers {
+		id := sub.id
 		entry := map[string]any{
 			"type": "file",
-			"path": a.providerPath(id),
+			"path": sub.path,
 			"override": map[string]any{
-				"additional-prefix": "[" + sub.Name + "] ",
+				"additional-prefix": "[" + sub.name + "] ",
 				"udp":               true,
 			},
 		}
-		if f := strings.TrimSpace(sub.IncludeFilter); f != "" {
+		if f := strings.TrimSpace(sub.includeFilter); f != "" {
 			entry["filter"] = f
 		}
-		if f := strings.TrimSpace(sub.ExcludeFilter); f != "" {
+		if f := strings.TrimSpace(sub.excludeFilter); f != "" {
 			entry["exclude-filter"] = f
 		}
 		providers[id] = entry
 		useIDs = append(useIDs, id)
 		// 子分组只挂自己的 provider：默认选中第一个节点，而不是 DIRECT
 		subGroups = append(subGroups, map[string]any{
-			"name": "📦 " + sub.Name,
+			"name": "📦 " + sub.name,
 			"type": "select",
 			"use":  []any{id},
 		})
@@ -218,8 +277,8 @@ func (a *App) BuildConfig() (map[string]any, error) {
 	}
 	// 订阅更新后的质量检测会把被公开库标记为代理/VPN/Tor 的节点排除出自动选择；
 	// 组内仍由 url-test 按延迟选。
-	if exclude := a.autoExcludeFilter(); exclude != "" {
-		groups[1].(map[string]any)["exclude-filter"] = exclude
+	if deps.autoExclude != "" {
+		groups[1].(map[string]any)["exclude-filter"] = deps.autoExclude
 	}
 	groups = append(groups, subGroups...)
 	// 内部质量检测组：只被本地 listener 使用，不对用户展示。
@@ -237,7 +296,7 @@ func (a *App) BuildConfig() (map[string]any, error) {
 			"name":   qualityListenerName,
 			"type":   "mixed",
 			"listen": "127.0.0.1",
-			"port":   a.qualityPort(),
+			"port":   deps.qualityPort,
 			"udp":    false,
 			"proxy":  groupQuality,
 		},
@@ -249,25 +308,25 @@ func (a *App) BuildConfig() (map[string]any, error) {
 	// 去广告（单一开关）：优先 anti-AD 增强列表，未就绪时用内置 category-ads-all 兜底；
 	// 两者都就绪时合并，确保 anti-AD 未覆盖的旧域名仍被拦截。
 	if s.Mode == "rule" && s.AdBlock {
-		if a.antiAdReady() {
+		if deps.antiAdPath != "" {
 			ruleProviders = map[string]any{
 				"anti-ad": map[string]any{
 					"type":     "file",
 					"behavior": "domain",
 					"format":   "mrs",
-					"path":     a.antiAdPath(),
+					"path":     deps.antiAdPath,
 				},
 			}
 			rules = append(rules, "RULE-SET,anti-ad,REJECT")
 		}
-		if a.geoSiteReady() {
+		if deps.geoSite {
 			rules = append(rules, "GEOSITE,category-ads-all,REJECT")
 		}
 	}
 	if s.RulePreset == "cn-direct" {
 		// 域名优先：国内域名解析到海外 CDN IP 时（境外 DoH/ECS 很常见），
 		// 只看 IP 会误判成代理；geosite,cn 按域名先直连，和 FlClash 一致。
-		if a.geoSiteReady() {
+		if deps.geoSite {
 			rules = append(rules,
 				"GEOSITE,cn,DIRECT",
 				// Apple / Google 中国域名在 geolocation-!cn 里，单独直连可避免走代理。
@@ -276,17 +335,17 @@ func (a *App) BuildConfig() (map[string]any, error) {
 			)
 		}
 		// 可选：country.mmdb 的 GEOIP,CN（默认关闭，用户可在规则页开启）。
-		if s.GeoIPEnable && a.geoIPReady() {
+		if deps.geoIP {
 			rules = append(rules, "GEOIP,CN,DIRECT")
 		}
-		if a.ensureRuleProviderYAML() {
+		if deps.cnIPPath != "" {
 			if ruleProviders == nil {
 				ruleProviders = map[string]any{}
 			}
 			ruleProviders["cn-ip"] = map[string]any{
 				"type":     "file",
 				"behavior": "ipcidr",
-				"path":     a.ruleProviderPath(),
+				"path":     deps.cnIPPath,
 			}
 			rules = append(rules, "RULE-SET,cn-ip,DIRECT")
 		}
@@ -307,7 +366,7 @@ func (a *App) BuildConfig() (map[string]any, error) {
 	}
 	cfg["rules"] = rules
 
-	return cfg, nil
+	return cfg
 }
 
 func subGroups2Names(groups []any) []any {
@@ -354,7 +413,11 @@ func itoa(v int) string {
 
 // WriteConfig 落盘配置。
 func (a *App) WriteConfig() error {
-	cfg, err := a.BuildConfig()
+	return a.writeConfig(a.snapshotConfig())
+}
+
+func (a *App) writeConfig(input configSnapshot) error {
+	cfg, err := a.buildConfig(input)
 	if err != nil {
 		return err
 	}

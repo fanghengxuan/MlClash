@@ -198,9 +198,13 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	a.mu.RLock()
+	token := randomToken(16)
+	a.mu.Lock()
 	pwd := a.settings.PanelPassword
-	a.mu.RUnlock()
+	if pwd != "" && body.Password == pwd {
+		a.session = token
+	}
+	a.mu.Unlock()
 
 	if pwd == "" {
 		writeJSON(w, 200, okBody(nil))
@@ -210,10 +214,6 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "密码错误")
 		return
 	}
-	token := randomToken(16)
-	a.sessionMu.Lock()
-	a.session = token
-	a.sessionMu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name:     "mmp_token",
 		Value:    token,
@@ -233,80 +233,60 @@ func (a *App) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	ticket := a.applyTicket()
 	var patch map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeErr(w, 400, "请求体不是合法 JSON")
 		return
 	}
 
-	a.mu.Lock()
-	prev := a.settings
-	s := a.settings
-	if err := s.applyPatch(patch); err != nil {
-		a.mu.Unlock()
-		writeErr(w, 400, err.Error())
-		return
-	}
-	a.settings = s
-	err := a.saveSettings()
-	a.mu.Unlock()
-
-	// 规则来源换了就要立刻重新下载，否则只是「设置里写了新来源、实际还用旧的 chnroute.txt」
-	ruleSourceChanged := prev.RuleSourcePreset != s.RuleSourcePreset || prev.RuleSourceURL != s.RuleSourceURL
-	if ruleSourceChanged {
-		a.bgTasks.Add(1)
-		go func() {
-			defer a.bgTasks.Done()
-			if _, rerr := a.UpdateRuleSet(""); rerr != nil {
-				a.addLog("warning", "规则来源已切换，但下载失败："+rerr.Error())
-				return
-			}
-			// 切到国内直连时顺带补齐域名/可选 GEOIP 规则；失败只记日志，IP 规则仍可用。
-			_ = a.EnsureGeoSite(false)
-			if s.GeoIPEnable {
-				_ = a.EnsureGeoIP(false)
-			}
-			a.addLog("info", "规则来源已切换并重新下载完成")
-			if a.engine.Running() {
-				_ = a.engine.Reload()
-			}
-		}()
+	var s Settings
+	for {
+		a.mu.RLock()
+		s = a.settings
+		version := a.settingsVersion
+		a.mu.RUnlock()
+		if err := s.applyPatch(patch); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		tmp, err := stageMetadataJSON(a.settingsPath(), s)
+		if err != nil {
+			writeErr(w, 500, "保存设置失败："+err.Error())
+			return
+		}
+		committed, err := a.commitSettingsCandidate(tmp, s, version, ticket)
+		_ = os.Remove(tmp)
+		if err != nil {
+			writeErr(w, 500, "保存设置失败："+err.Error())
+			return
+		}
+		if committed {
+			break
+		}
+		if err := r.Context().Err(); err != nil {
+			writeErr(w, 500, "保存设置失败："+err.Error())
+			return
+		}
 	}
 	// 从 proxy-all 切回 cn-direct 时也要补域名规则；开启去广告同样依赖 geosite.dat。
 	if (s.RulePreset == "cn-direct" || s.AdBlock) && !a.geoSiteReady() {
-		a.ensureGeoSiteAsync()
+		a.ensureGeoSiteAsync(ticket)
 	}
 	if s.GeoIPEnable && !a.geoIPReady() {
-		a.ensureGeoIPAsync()
+		a.ensureGeoIPAsync(ticket)
 	}
 	if s.AdBlock && !a.antiAdReady() {
-		a.ensureAntiAdAsync()
-	}
-	if err != nil {
-		writeErr(w, 500, "保存设置失败："+err.Error())
-		return
-	}
-	// 改密码后让所有旧会话立即失效，否则旧 cookie 换个密码还能继续用。
-	if prev.PanelPassword != s.PanelPassword {
-		a.sessionMu.Lock()
-		a.session = ""
-		a.sessionMu.Unlock()
+		a.ensureAntiAdAsync(ticket)
 	}
 	a.invalidateCoreCache()
-	if prev.LogLevel != s.LogLevel && a.hub != nil {
-		a.hub.SetLogLevel(s.LogLevel)
-	}
 	a.addLog("info", "设置已更新")
 
-	// 同步应用：设置里的 mode / 端口 / 规则集都会影响运行中的内核，
-	// 异步重载会让界面读到“设置已保存但其实没生效”的假象。
-	if a.engine.Running() {
-		// Reload 内部会应用 iptables（配置未变化时也走这条分支），不要再重复重建。
-		if err := a.engine.Reload(); err != nil {
-			writeJSON(w, 500, map[string]any{"ok": false, "error": "设置已保存，但应用到内核失败：" + err.Error(),
-				"settings": publicSettings(s)})
-			return
-		}
+	// 设置已提交，仍在同一运行代时同步应用。
+	if err := a.appReload(ticket); err != nil {
+		writeJSON(w, 500, map[string]any{"ok": false, "error": "设置已保存，但应用到内核失败：" + err.Error(),
+			"settings": publicSettings(s)})
+		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "settings": publicSettings(s)})
 }
@@ -335,7 +315,6 @@ func (a *App) handleEngineRestart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	a.noteRestart()
 	go a.hub.syncProviderCounts()
 	writeJSON(w, 200, okBody(map[string]any{"message": "已重启"}))
 }
@@ -351,21 +330,11 @@ func (a *App) handleIptablesApply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleEngineReload(w http.ResponseWriter, r *http.Request) {
-	if err := a.appReload(); err != nil {
+	if err := a.engine.Reload(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, okBody(map[string]any{"message": "配置已重载"}))
-}
-
-func (a *App) appReload() error {
-	if !a.engine.Running() {
-		if err := a.WriteConfig(); err != nil {
-			return err
-		}
-		return nil
-	}
-	return a.engine.Reload()
 }
 
 // ---------- 订阅 ----------
@@ -460,6 +429,7 @@ func (a *App) subNameExists(name, excludeID string) bool {
 }
 
 func (a *App) handleCreateSub(w http.ResponseWriter, r *http.Request) {
+	ticket := a.applyTicket()
 	var body struct {
 		Name          string `json:"name"`
 		URL           string `json:"url"`
@@ -507,6 +477,8 @@ func (a *App) handleCreateSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.subs = append(a.subs, sub)
+	a.noteSubSourceLocked(sub.ID)
+	a.subsVersion++
 	a.mu.Unlock()
 
 	// 网络拉取不持有 a.mu：期间 /api/subs、/api/status 等读接口不受阻塞。
@@ -551,9 +523,11 @@ func (a *App) handleCreateSub(w http.ResponseWriter, r *http.Request) {
 		a.prog("add", sub.Name, "nodes", fmt.Sprintf("内核已加载 %d 个节点", finalCount), false, false)
 	}
 	a.addLog("info", fmt.Sprintf("已添加订阅 %s（%d 个节点）", sub.Name, finalCount))
-	if a.engine.Running() {
+	if a.engine.ready(ticket) {
 		a.prog("add", sub.Name, "reload", "重新生成配置并热重载内核…", false, false)
-		_ = a.appReload()
+	}
+	_ = a.appReload(ticket)
+	if a.engine.ready(ticket) {
 		a.hub.syncProviderCounts()
 	}
 	a.prog("add", sub.Name, "done", "订阅已添加", true, false)
@@ -561,80 +535,16 @@ func (a *App) handleCreateSub(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleUpdateSub(w http.ResponseWriter, r *http.Request) {
+	ticket := a.applyTicket()
 	id := r.PathValue("id")
-	var body struct {
-		Name          *string `json:"name"`
-		URL           *string `json:"url"`
-		Interval      *int    `json:"interval"`
-		Enabled       *bool   `json:"enabled"`
-		IncludeFilter *string `json:"includeFilter"`
-		ExcludeFilter *string `json:"excludeFilter"`
-	}
+	var body subPatch
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "请求体不是合法 JSON")
 		return
 	}
 
-	a.mu.Lock()
-	sub, _ := a.findSub(id)
-	if sub == nil {
-		a.mu.Unlock()
-		writeErr(w, 404, "订阅不存在")
-		return
-	}
-	refetch := false
-	if body.Name != nil && strings.TrimSpace(*body.Name) != "" {
-		newName := strings.TrimSpace(*body.Name)
-		if a.subNameExists(newName, id) {
-			a.mu.Unlock()
-			writeErr(w, 400, fmt.Sprintf("订阅名称「%s」已存在，请换一个", newName))
-			return
-		}
-		sub.Name = newName
-	}
-	if body.URL != nil {
-		nu := strings.TrimSpace(*body.URL)
-		// 前端编辑时可能把脱敏后的 *** 回传：视为未修改，避免把订阅地址写坏。
-		if nu != "" && !strings.Contains(nu, "***") {
-			if u, err := url.Parse(nu); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-				a.mu.Unlock()
-				writeErr(w, 400, "订阅地址必须是 http/https 链接")
-				return
-			}
-			if nu != sub.URL {
-				sub.URL = nu
-				refetch = true
-			}
-		}
-	}
-	if body.Interval != nil {
-		iv := *body.Interval
-		if iv < 0 {
-			iv = 0
-		}
-		sub.Interval = iv
-	}
-	if body.Enabled != nil {
-		sub.Enabled = *body.Enabled
-	}
-	if body.IncludeFilter != nil {
-		sub.IncludeFilter = strings.TrimSpace(*body.IncludeFilter)
-	}
-	if body.ExcludeFilter != nil {
-		sub.ExcludeFilter = strings.TrimSpace(*body.ExcludeFilter)
-	}
-	var err error
-	if !refetch {
-		err = a.saveSubsLocked()
-	}
-	a.mu.Unlock()
-
-	if refetch {
-		// 网络拉取不持锁；refreshSubByID 内部用 subMu 串行化。
-		err = a.refreshSubByID(id)
-	}
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	if code, err := a.updateSub(r.Context(), id, body, stageMetadataJSON); err != nil {
+		writeErr(w, code, err.Error())
 		return
 	}
 
@@ -645,13 +555,12 @@ func (a *App) handleUpdateSub(w http.ResponseWriter, r *http.Request) {
 	}
 	a.mu.RUnlock()
 
-	if a.engine.Running() {
-		_ = a.appReload()
-	}
+	_ = a.appReload(ticket)
 	writeJSON(w, 200, okBody(map[string]any{"sub": dto}))
 }
 
 func (a *App) handleDeleteSub(w http.ResponseWriter, r *http.Request) {
+	ticket := a.applyTicket()
 	id := r.PathValue("id")
 
 	a.subMu.Lock()
@@ -665,6 +574,7 @@ func (a *App) handleDeleteSub(w http.ResponseWriter, r *http.Request) {
 	}
 	name := a.subs[idx].Name
 	a.subs = append(a.subs[:idx], a.subs[idx+1:]...)
+	delete(a.subSourceVersions, id)
 	_ = a.saveSubsLocked()
 	a.mu.Unlock()
 
@@ -673,13 +583,12 @@ func (a *App) handleDeleteSub(w http.ResponseWriter, r *http.Request) {
 	_ = removeIfExists(filepath.Join(a.dataDir, "cache", id+".sub"))
 	a.subMu.Unlock()
 	a.addLog("info", "已删除订阅 "+name)
-	if a.engine.Running() {
-		_ = a.appReload()
-	}
+	_ = a.appReload(ticket)
 	writeJSON(w, 200, okBody(nil))
 }
 
 func (a *App) handleRefreshSub(w http.ResponseWriter, r *http.Request) {
+	ticket := a.applyTicket()
 	id := r.PathValue("id")
 
 	err := a.refreshSubByID(id)
@@ -701,9 +610,11 @@ func (a *App) handleRefreshSub(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if a.engine.Running() {
+	if a.engine.ready(ticket) {
 		a.prog("refresh", name, "reload", "重新生成配置并热重载内核…", false, false)
-		_ = a.appReload()
+	}
+	_ = a.appReload(ticket)
+	if a.engine.ready(ticket) {
 		a.hub.syncProviderCounts()
 	}
 	a.prog("refresh", name, "done", "订阅已更新", true, false)
@@ -711,6 +622,7 @@ func (a *App) handleRefreshSub(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleRefreshAll(w http.ResponseWriter, r *http.Request) {
+	ticket := a.applyTicket()
 	a.mu.RLock()
 	ids := make([]string, 0, len(a.subs))
 	for _, s := range a.subs {
@@ -738,9 +650,11 @@ func (a *App) handleRefreshAll(w http.ResponseWriter, r *http.Request) {
 			refreshed++
 		}
 	}
-	if a.engine.Running() && refreshed > 0 {
-		_ = a.appReload()
-		go a.hub.syncProviderCounts()
+	if refreshed > 0 {
+		_ = a.appReload(ticket)
+		if a.engine.ready(ticket) {
+			go a.hub.syncProviderCounts()
+		}
 	}
 	resp := okBody(map[string]any{"refreshed": refreshed, "failed": failed})
 	if firstErr != "" {
@@ -1320,6 +1234,7 @@ const testURLConst = "http://www.gstatic.com/generate_204"
 // handleImportSub 直接导入配置文本（Clash YAML 或 base64/明文节点列表）。
 // 用于订阅地址在路由器上拉不动（被墙 / MTU / DNS）时的手动兜底。
 func (a *App) handleImportSub(w http.ResponseWriter, r *http.Request) {
+	ticket := a.applyTicket()
 	var body struct {
 		Name    string `json:"name"`
 		Content string `json:"content"`
@@ -1375,6 +1290,7 @@ func (a *App) handleImportSub(w http.ResponseWriter, r *http.Request) {
 
 	a.mu.Lock()
 	a.subs = append(a.subs, sub)
+	a.noteSubSourceLocked(sub.ID)
 	err = a.saveSubsLocked()
 	a.mu.Unlock()
 	if err != nil {
@@ -1385,9 +1301,11 @@ func (a *App) handleImportSub(w http.ResponseWriter, r *http.Request) {
 	a.prog("import", name, "parse", fmt.Sprintf("识别为 %s，解析出 %d 个节点", res.Format, res.NodeCount), false, false)
 	a.prog("import", name, "write", "节点已保存", false, false)
 	a.addLog("info", fmt.Sprintf("已导入配置 %s（%d 个节点，格式 %s）", name, res.NodeCount, res.Format))
-	if a.engine.Running() {
+	if a.engine.ready(ticket) {
 		a.prog("import", name, "reload", "重新生成配置并热重载内核…", false, false)
-		_ = a.appReload()
+	}
+	_ = a.appReload(ticket)
+	if a.engine.ready(ticket) {
 		go a.hub.syncProviderCounts()
 	}
 	a.prog("import", name, "done", "导入完成", true, false)
@@ -1494,6 +1412,7 @@ func (a *App) handleRuleSetInfo(w http.ResponseWriter, r *http.Request) {
 
 // handleRuleSetUpdate 立即更新规则集（可传入临时自定义地址）。
 func (a *App) handleRuleSetUpdate(w http.ResponseWriter, r *http.Request) {
+	ticket := a.applyTicket()
 	var body struct {
 		URL    string `json:"url"`
 		Preset string `json:"preset"`
@@ -1547,9 +1466,7 @@ func (a *App) handleRuleSetUpdate(w http.ResponseWriter, r *http.Request) {
 			a.addLog("warning", "增强广告规则更新失败："+err.Error())
 		}
 	}
-	if a.engine.Running() {
-		_ = a.appReload()
-	}
+	_ = a.appReload(ticket)
 	resp := map[string]any{"ok": true, "meta": meta, "geosite": a.geoSiteStatus(), "geoip": a.geoIPStatus(), "antiAd": a.antiAdStatus()}
 	if geoErr != "" {
 		resp["geositeError"] = geoErr

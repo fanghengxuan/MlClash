@@ -239,17 +239,16 @@ func (h *Hub) logLoop() {
 			time.Sleep(2 * time.Second)
 			continue
 		}
+		// 每 5 分钟重连一次；设置日志级别时会通过 SetLogLevel 立即取消当前流
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		h.app.mu.RLock()
 		level := h.app.settings.LogLevel
-		h.app.mu.RUnlock()
-
-		// 每 5 分钟重连一次；设置日志级别时会通过 SetLogLevel 立即取消当前流
 		h.logMu.Lock()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		h.logToken++
 		tok := h.logToken
 		h.logCancel = cancel
 		h.logMu.Unlock()
+		h.app.mu.RUnlock()
 		_ = h.app.clash.StreamLogs(ctx, level, func(e LogEntry) { h.pushLog(e) })
 		cancel()
 		h.logMu.Lock()
@@ -283,22 +282,43 @@ func (h *Hub) maintenanceLoop() {
 // syncProviderCounts 用 provider 的真实节点数修正订阅显示数量；
 // 若某个 provider 加载失败（例如节点参数不被内核接受），把内核报错回填到订阅状态。
 func (h *Hub) syncProviderCounts() {
-	if !h.app.engine.Running() {
+	a := h.app
+	e := a.engine
+	a.mu.RLock()
+	e.mu.Lock()
+	ticket := e.ticketLocked()
+	ready := e.readyLocked(ticket)
+	e.mu.Unlock()
+	if !ready {
+		a.mu.RUnlock()
 		return
 	}
-	provs, err := h.app.clash.Providers()
+	sources := make(map[string]uint64, len(a.subs))
+	for _, sub := range a.subs {
+		sources[sub.ID] = a.subSourceVersions[sub.ID]
+	}
+	a.mu.RUnlock()
+	provs, err := a.clash.Providers()
 	if err != nil {
 		return
 	}
 	logTail := ""
-	if b, err := os.ReadFile(h.app.logPath()); err == nil {
+	if b, err := os.ReadFile(a.logPath()); err == nil {
 		logTail = tail(string(b), 30000)
 	}
-	h.app.mu.Lock()
-	defer h.app.mu.Unlock()
+	a.mu.Lock()
+	e.mu.Lock()
+	if !e.readyLocked(ticket) {
+		e.mu.Unlock()
+		a.mu.Unlock()
+		return
+	}
 	changed := false
-	for i := range h.app.subs {
-		sub := &h.app.subs[i]
+	for i := range a.subs {
+		sub := &a.subs[i]
+		if source, ok := sources[sub.ID]; !ok || source != a.subSourceVersions[sub.ID] {
+			continue
+		}
 		p, ok := provs[sub.ID]
 		if !ok || len(p.Proxies) == 0 {
 			if reason := extractProviderError(logTail, sub.ID); reason != "" && sub.Status != "error" {
@@ -318,8 +338,14 @@ func (h *Hub) syncProviderCounts() {
 			changed = true
 		}
 	}
+	e.mu.Unlock()
+	var saveErr error
 	if changed {
-		_ = h.app.saveSubsLocked()
+		saveErr = a.saveSubsLocked()
+	}
+	a.mu.Unlock()
+	if saveErr != nil {
+		a.addLog("warning", "保存订阅节点统计失败："+saveErr.Error())
 	}
 }
 

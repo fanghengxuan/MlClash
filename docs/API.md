@@ -21,24 +21,35 @@
 ```json
 {
   "ok": true,
-  "panel": { "version": "1.0.0", "uptime": 812, "host": "192.168.50.1", "platform": "linux/arm" },
+  "panel": { "version": "3.2.0", "uptime": 812, "platform": "linux/arm", "dataDir": "/koolshare/mlclash" },
   "engine": {
     "running": true,
+    "wanted": true,
+    "autoRecover": { "attempts": 0, "lastErr": "", "nextAt": 0, "recovered": 0 },
+    "autoRestart": true,
+    "restartEvery": 24,
+    "restartAt": "03:00",
+    "lastRestartAt": 1792942000,
+    "nextRestartAt": 1793028400,
     "version": "1.19.33",
     "pid": 30211,
     "uptime": 720,
     "mode": "rule",
+    "modeActual": "rule",
     "redirPort": 3333,
     "mixedPort": 7890,
+    "mixedPortActual": 7890,
     "memory": 42.7
   },
-  "net": { "uploadSpeed": 12543, "downloadSpeed": 861233, "connections": 87 },
+  "net": { "uploadSpeed": 12543, "downloadSpeed": 861233, "upTotal": 1234567, "downTotal": 98765432, "connections": 87 },
   "iptables": { "applied": true, "lastApply": 1792942000, "blockQuic": true },
   "subs": { "count": 2, "nodeCount": 84, "lastRefresh": 1792941900 }
 }
 ```
 
-`engine.running=false` 时 `engine` 其余字段可为 `null`/省略；`net` 全为 0。
+`engine.wanted` 表示用户期望内核运行（数据目录中的 `enabled` 标记）。`autoRecover` 记录连续失败次数、最近错误、下次重试时间和最近恢复成功时间。`restartEvery` 以小时为单位，`restartAt` 为 `HH:MM` 或空字符串。恢复和定时重启的时间戳为 `0` 时表示当前没有对应时间。
+
+`version`、`pid`、`uptime`、`mode`、`redirPort`、`mixedPort` 和 `memory` 只在内核运行时返回，`memory` 以 MiB 为单位。`modeActual` 和 `mixedPortActual` 在取得内核生效配置时返回。`net` 使用最近的流量和连接采样，停机时可能仍包含上一次采样值。速率以字节/秒为单位，累计流量以字节为单位。
 
 ### `GET /api/settings` / `PUT /api/settings`
 
@@ -200,7 +211,7 @@ SSE 断线由前端自动重连（EventSource 自带）。
 }
 ```
 
-`backupVersion` 为空表示没有可回滚的旧版本。
+有可用备份时返回 `backupVersion` 和 `backupTime`（零值字段会省略）。
 
 ### `POST /api/kernel/upload`（multipart/form-data，字段名 `file`）
 
@@ -215,7 +226,7 @@ SSE 断线由前端自动重连（EventSource 自带）。
 2. ELF 魔数 + 32 位 + `e_machine=40`（ARM）；UPX 压缩过的内核同样接受
 3. 跑 `mihomo -v`，必须能执行
 4. 用**当前配置**跑 `mihomo -t`，必须接受本插件的配置
-5. 备份旧内核到 `<dataDir>/kernel/`（保留最近 3 个）
+5. 备份旧内核到 `<dataDir>/kernel/`（`mihomo.backup-*` 保留最近 1 份）
 6. 替换 → 若引擎在运行则重启；**启动失败会自动回滚到旧内核**
 
 ```json
@@ -275,15 +286,15 @@ SSE 断线由前端自动重连（EventSource 自带）。
 
 ### `GET /api/netinfo`
 
-网络状态（出口 IP 对比）。首次调用或缓存过期时返回 `{"pending":true}`，前端 2 秒后重试；
-`?refresh=1` 强制同步探测。
+概览运行信息，包括当前节点及延迟、连接数、内核内存和累计流量。首次调用或缓存过期时在后台采集并返回 `{"ok":true,"pending":true}`，前端 2 秒后重试。缓存有效期为 60 秒，命中时返回 `cached: true`。`?refresh=1` 同步采集并更新缓存，响应省略 `cached`。
+
+节点延迟优先使用内核已有的测速记录，`nodeDelayAt` 为该记录的时间字符串。有当前节点且缺少可用延迟时，由内核测速一次（5 秒超时），此时 `nodeDelayAt` 为空字符串。`nodeDelay` 以毫秒为单位，`memoryMb` 以 MiB 为单位，累计流量以字节为单位。出口比较的兼容字段 `direct`、`proxy` 固定为 `null`，`sameIp`、`proxied` 固定为 `false`。
 
 ```json
-{"ok":true,"info":{
-  "direct":{"ip":"1.2.3.4","countryCode":"US","country":"美国","isp":"…","kind":"机房/云","latencyMs":320},
-  "proxy":{"ip":"5.6.7.8","countryCode":"JP","country":"日本","isp":"…","kind":"住宅/商业","latencyMs":95},
-  "sameIp":false,"proxied":true,"node":"[机场A] 日本 01","nodeDelay":88,
-  "connections":12,"memoryMb":41.2,"upTotal":1234567,"downTotal":98765432,"updatedAt":…}}
+{"ok":true,"cached":true,"info":{
+  "direct":null,"proxy":null,"sameIp":false,"proxied":false,
+  "node":"[机场A] 日本 01","nodeDelay":88,"nodeDelayAt":"2026-11-05T10:00:00+08:00",
+  "connections":12,"memoryMb":41.2,"upTotal":1234567,"downTotal":98765432,"updatedAt":1793844012}}
 ```
 
 ### 1.4.0 新增接口
@@ -328,8 +339,6 @@ SSE 断线由前端自动重连（EventSource 自带）。
 | `restartAt` | `HH:MM` 或空 | 每天固定时刻重启，非法 400 |
 | `autoIntervalSec` | 30..3600 | 自动选择（url-test）健康检查间隔 |
 | `autoToleranceMs` | 0..1000 | 切换容差，避免节点间抖动 |
-
-`/api/status` 的 `engine` 新增 `lastRestartAt`、`nextRestartAt`（0 表示无）。
 
 #### `GET /api/reachability`
 

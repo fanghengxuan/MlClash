@@ -213,7 +213,10 @@ func (a *App) fetchGeoBytes(src string) ([]byte, error) {
 func (a *App) EnsureGeoSite(force bool) error {
 	a.geoMu.Lock()
 	defer a.geoMu.Unlock()
+	return a.ensureGeoSiteLocked(force)
+}
 
+func (a *App) ensureGeoSiteLocked(force bool) error {
 	path := a.geoSitePath()
 	fi, statErr := os.Stat(path)
 	hasFile := statErr == nil && !fi.IsDir() && fi.Size() >= geoSiteMinBytes && fi.Size() <= geoSiteMaxBytes
@@ -293,38 +296,9 @@ func (a *App) EnsureGeoSite(force bool) error {
 	return fmt.Errorf("域名规则%s", msg)
 }
 
-// ensureGeoSiteAsync 在后台补齐 geosite.dat，成功后热重载让 GEOSITE 规则生效。
-func (a *App) ensureGeoSiteAsync() {
-	if a.geoSiteReady() {
-		return
-	}
-	a.bgTasks.Add(1)
-	safeGo("geosite-init", func() {
-		defer a.bgTasks.Done()
-		if err := a.EnsureGeoSite(false); err != nil {
-			a.addLog("warning", "域名规则初始化失败："+err.Error())
-			return
-		}
-		if a.engine == nil {
-			return
-		}
-		// 内核可能还在启动：status.running 早于 external-controller 就绪，
-		// 直接 Reload 会拿到 connection refused。等 API 真正可用再重载。
-		deadline := time.Now().Add(30 * time.Second)
-		for time.Now().Before(deadline) {
-			if !a.engine.Running() {
-				return // 用户没有让引擎运行；下次启动时配置里就会带 GEOSITE
-			}
-			if _, err := a.clash.Version(); err == nil {
-				if err := a.engine.Reload(); err != nil {
-					a.addLog("warning", "域名规则已就绪，但热重载失败："+err.Error())
-				}
-				return
-			}
-			time.Sleep(2 * time.Second)
-		}
-		a.addLog("warning", "域名规则已就绪，但内核 30 秒内未就绪，暂未热重载")
-	})
+// ensureGeoSiteAsync 在后台补齐 geosite.dat，完成后向申请代提交重载。
+func (a *App) ensureGeoSiteAsync(ticket engineTicket) {
+	a.ensureRuleResourceAsync(ticket, ruleGeoSite, "geosite-init", "域名规则", &a.geoMu, a.ensureGeoSiteLocked)
 }
 
 // ---------- 可选：GEOIP,CN（country.mmdb） ----------
@@ -440,7 +414,10 @@ func (a *App) geoIPDue() bool {
 func (a *App) EnsureGeoIP(force bool) error {
 	a.geoMu.Lock()
 	defer a.geoMu.Unlock()
+	return a.ensureGeoIPLocked(force)
+}
 
+func (a *App) ensureGeoIPLocked(force bool) error {
 	path := a.geoIPPath()
 	fi, statErr := os.Stat(path)
 	hasFile := statErr == nil && !fi.IsDir() && fi.Size() >= geoIPMinBytes && fi.Size() <= geoIPMaxBytes
@@ -508,36 +485,12 @@ func (a *App) EnsureGeoIP(force bool) error {
 	return fmt.Errorf("GEOIP 数据库%s", msg)
 }
 
-func (a *App) ensureGeoIPAsync() {
+func (a *App) ensureGeoIPAsync(ticket engineTicket) {
 	a.mu.RLock()
 	enabled := a.settings.GeoIPEnable
 	a.mu.RUnlock()
-	if !enabled || a.geoIPReady() {
+	if !enabled {
 		return
 	}
-	a.bgTasks.Add(1)
-	safeGo("geoip-init", func() {
-		defer a.bgTasks.Done()
-		if err := a.EnsureGeoIP(false); err != nil {
-			a.addLog("warning", "GEOIP 数据库初始化失败："+err.Error())
-			return
-		}
-		if a.engine == nil {
-			return
-		}
-		deadline := time.Now().Add(30 * time.Second)
-		for time.Now().Before(deadline) {
-			if !a.engine.Running() {
-				return
-			}
-			if _, err := a.clash.Version(); err == nil {
-				if err := a.engine.Reload(); err != nil {
-					a.addLog("warning", "GEOIP 已就绪，但热重载失败："+err.Error())
-				}
-				return
-			}
-			time.Sleep(2 * time.Second)
-		}
-		a.addLog("warning", "GEOIP 已就绪，但内核 30 秒内未就绪，暂未热重载")
-	})
+	a.ensureRuleResourceAsync(ticket, ruleGeoIP, "geoip-init", "GEOIP 数据库", &a.geoMu, a.ensureGeoIPLocked)
 }

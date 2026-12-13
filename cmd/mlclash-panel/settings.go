@@ -59,6 +59,12 @@ type Settings struct {
 	APIPort     int    `json:"apiPort"`
 }
 
+func (a *App) settingsSnapshot() Settings {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.settings
+}
+
 func defaultSettings() Settings {
 	return Settings{
 		Mode:             "rule",
@@ -98,7 +104,7 @@ func defaultSettings() Settings {
 
 func (a *App) loadSettings() {
 	a.settings = defaultSettings()
-	b, err := os.ReadFile(filepath.Join(a.dataDir, "settings.json"))
+	b, err := os.ReadFile(a.settingsPath())
 	if err == nil {
 		_ = json.Unmarshal(b, &a.settings)
 	}
@@ -140,8 +146,46 @@ func (a *App) loadSettings() {
 	a.saveSettings()
 }
 
+func (a *App) settingsPath() string { return filepath.Join(a.dataDir, "settings.json") }
+
 func (a *App) saveSettings() error {
-	return writeJSONAtomic(filepath.Join(a.dataDir, "settings.json"), a.settings)
+	return replaceMetadataJSON(a.settingsPath(), a.settings)
+}
+
+// publishSettingsLocked invalidates outstanding candidates and source intents
+// whenever an entry point changes the corresponding settings.
+func (a *App) publishSettingsLocked(s Settings) bool {
+	changed := a.settings.RuleSourcePreset != s.RuleSourcePreset || a.settings.RuleSourceURL != s.RuleSourceURL
+	a.settings = s
+	a.settingsVersion++
+	if changed {
+		a.ruleSourceVersion++
+	}
+	return changed
+}
+
+func (a *App) commitSettingsCandidate(tmp string, s Settings, version uint64, ticket engineTicket) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if version != a.settingsVersion {
+		return false, nil
+	}
+	if err := os.Rename(tmp, a.settingsPath()); err != nil {
+		return false, err
+	}
+	prev := a.settings
+	sourceChanged := a.publishSettingsLocked(s)
+	if prev.PanelPassword != s.PanelPassword {
+		a.session = ""
+	}
+	if prev.LogLevel != s.LogLevel && a.hub != nil {
+		a.hub.SetLogLevel(s.LogLevel)
+	}
+	if sourceChanged {
+		a.bgTasks.Add(1)
+		go a.refreshCommittedRuleSource(a.ruleSourceVersion, s, ticket)
+	}
+	return true, nil
 }
 
 // validateSettings 校验外部传入的改动并返回给前端的完整设置。

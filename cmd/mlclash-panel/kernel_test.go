@@ -117,10 +117,10 @@ func TestImportSubWritesProvider(t *testing.T) {
 	}
 }
 
-// 自签证书的订阅：默认校验会失败，应自动降级（跳过校验）后成功
-func TestFetchSubscriptionInsecureFallback(t *testing.T) {
-	a := newTestApp(t)
-	a.settings.SubInsecure = false // 强制走"先校验、失败再降级"的路径
+// 自签证书的订阅只有在显式允许跳过证书校验时才拉取成功。
+func TestFetchSubscriptionSelfSignedRequiresInsecure(t *testing.T) {
+	a := newBackendTestApp(t)
+	a.settings.SubProxyMode = "direct"
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ua := r.Header.Get("User-Agent"); ua == "" {
 			t.Errorf("请求没有带 UA")
@@ -130,8 +130,17 @@ func TestFetchSubscriptionInsecureFallback(t *testing.T) {
 	defer srv.Close()
 
 	sub := Sub{ID: "s_tls", Name: "TLS 机场", URL: srv.URL, Enabled: true, Status: "never"}
+	a.settings.SubInsecure = false
+	if err := a.fetchSub(&sub); err == nil || !strings.Contains(err.Error(), "证书校验失败") {
+		t.Fatalf("关闭 SubInsecure 时应拒绝自签证书，实际 %v", err)
+	}
+	if fileExists(a.providerPath(sub.ID)) {
+		t.Fatal("证书校验失败后不应写入节点文件")
+	}
+
+	a.settings.SubInsecure = true
 	if err := a.fetchSub(&sub); err != nil {
-		t.Fatalf("自签证书应能自动降级通过: %v", err)
+		t.Fatalf("开启 SubInsecure 时应允许自签证书: %v", err)
 	}
 	if sub.NodeCount != 2 || sub.Format != formatClash {
 		t.Fatalf("解析结果不对: %+v", sub)

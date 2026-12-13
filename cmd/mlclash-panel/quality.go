@@ -80,49 +80,44 @@ func (a *App) saveQualityLocked() {
 
 func (a *App) qualityPortPath() string { return filepath.Join(a.dataDir, "quality-port") }
 
-// loadQualityPort 读取持久化的探测端口。固定端口避免内核已监听旧端口时，
-// 每次重启/热重载都把端口往后推。
+// loadQualityPort initializes the process preference. Replacing the persisted
+// preference requires a core configuration acceptance boundary.
 func (a *App) loadQualityPort() {
-	a.mu.RLock()
-	s := a.settings
-	a.mu.RUnlock()
+	s := a.settingsSnapshot()
 
 	p := 0
 	if b, err := os.ReadFile(a.qualityPortPath()); err == nil {
 		p, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 	}
-	if p > 1024 && p < 65536 && p != s.MixedPort && p != s.RedirPort && p != s.APIPort && p != panelPort {
+	if qualityPortFits(p, s) {
 		a.qualityPortNum = p
 		return
 	}
 	a.qualityPortNum = pickQualityPort(s, true)
-	a.saveQualityPort(a.qualityPortNum)
 }
 
-func (a *App) saveQualityPort(p int) {
-	_ = writeFileAtomic(a.qualityPortPath(), []byte(itoa(p)), 0o600)
+func qualityPortFits(p int, s Settings) bool {
+	return p > 1024 && p < 65536 && p != s.MixedPort && p != s.RedirPort && p != s.APIPort && p != panelPort
 }
 
-// qualityPort 返回进程内固定的质量探测端口。
-// 固定值很关键：如果按「当前是否被占用」动态选端口，内核已经监听旧端口时
-// 每次热重载都会换端口，配置永远无法稳定。只在启动时探测一次占用情况。
-func (a *App) qualityPort() int {
-	a.mu.RLock()
-	s := a.settings
-	a.mu.RUnlock()
-
-	a.qualityPortMu.Lock()
-	defer a.qualityPortMu.Unlock()
-	p := a.qualityPortNum
-	if p > 1024 && p < 65536 && p != s.MixedPort && p != s.RedirPort && p != s.APIPort && p != panelPort {
-		return p
+func (a *App) qualityPortCandidate(s Settings) int {
+	if qualityPortFits(a.qualityPortNum, s) {
+		return a.qualityPortNum
 	}
-	// 端口与内核端口冲突（用户改了设置）：重新选，但不再探测系统占用，
-	// 因为内核可能正占着旧端口，探测会把固定值不断推向新端口。
-	p = pickQualityPort(s, false)
-	a.qualityPortNum = p
-	a.saveQualityPort(p)
-	return p
+	// A running core can hold the old port. Rechecking system occupancy would
+	// move the listener on each reload.
+	return pickQualityPort(s, false)
+}
+
+func (a *App) canScanQualityPort() bool {
+	e := a.engine
+	e.mu.Lock()
+	usable := e.runningLocked() && !e.qualityPortUncertain && a.qualityPortNum > 1024 && a.qualityPortNum < 65536
+	e.mu.Unlock()
+	if !usable {
+		a.addLog("warning", "质量检测跳过：无法确认当前内核的质量探测端口")
+	}
+	return usable
 }
 
 func pickQualityPort(s Settings, checkFree bool) int {
@@ -218,7 +213,11 @@ func (a *App) scheduleQualityScan() {
 // scanNodeQuality 逐个切换内部质量组并探测出口 IP。
 // 同一 select 组一次只能指向一个节点，因此只能串行。
 func (a *App) scanNodeQuality() {
+	ticket := a.applyTicket()
 	if a.engine == nil || !a.engine.Running() {
+		return
+	}
+	if !a.canScanQualityPort() {
 		return
 	}
 	if !a.engine.waitCoreReady(15 * time.Second) {
@@ -264,18 +263,27 @@ func (a *App) scanNodeQuality() {
 			a.addLog("warning", "质量检测超时，保存已完成的结果")
 			break
 		}
+		if !a.canScanQualityPort() {
+			return
+		}
 		q := NodeQuality{Level: "unknown", At: time.Now().Unix()}
 		if err := a.clash.Select(groupQuality, name); err != nil {
 			q.Err = "切换节点失败：" + err.Error()
 		} else {
 			// 给内核一点时间应用选择，避免请求仍走上一个节点。
 			time.Sleep(80 * time.Millisecond)
+			if !a.canScanQualityPort() {
+				return
+			}
 			q = a.probeQualityVia(client)
 		}
 		items[name] = q
 		if i < len(scanNames)-1 {
 			time.Sleep(qualityScanPace)
 		}
+	}
+	if !a.canScanQualityPort() {
+		return
 	}
 
 	// 合并而不是整体覆盖：中途超时/失败的节点保留上次结果，同时清掉已不存在的节点。
@@ -307,7 +315,7 @@ func (a *App) scanNodeQuality() {
 	}
 	a.addLog("info", fmt.Sprintf("质量检测完成：%d 个节点，%d 个有风险", len(items), risky))
 	// 让「自动选择」的 exclude-filter 立即生效。
-	_ = a.appReload()
+	_ = a.appReload(ticket)
 }
 
 // qualityScanNodes 取启用订阅的节点最终名（与 /proxies、分组里的名字一致）。
@@ -345,7 +353,7 @@ func (a *App) qualityScanNodes() []string {
 
 // qualityClient 经内部 mixed 监听端口出站，每次请求都新建连接。
 func (a *App) qualityClient() *http.Client {
-	proxyURL, _ := url.Parse("http://127.0.0.1:" + itoa(a.qualityPort()))
+	proxyURL := &url.URL{Scheme: "http", Host: "127.0.0.1:" + itoa(a.qualityPortNum)}
 	return &http.Client{
 		Timeout: qualityScanNodeTimeout,
 		Transport: &http.Transport{
