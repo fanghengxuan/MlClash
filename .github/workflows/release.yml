@@ -17,8 +17,13 @@ permissions:
 
 jobs:
   package:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
+      - name: 校验构建宿主为 macOS ARM64
+        run: |
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
@@ -60,15 +65,15 @@ jobs:
           cp .cache/kernel/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12.buildinfo dist/
           cd dist && ls -l
           for f in MlClash_*.tar.gz mihomo-linux-armv7-*-upx5.3.1; do
-            sha256sum "$f" > "$f.sha256"
+            shasum -a 256 "$f" > "$f.sha256"
           done
-          cat *.sha256
+          cat ./*.sha256
 
       - name: 复验新版本与包内固定内核
         run: |
           test "$(tar -xOzf dist/MlClash_${{ inputs.version }}_armv7_koolshare.tar.gz mlclash/version)" = "3.2.1"
           test "$(tar -xOzf dist/MlClash_${{ inputs.version }}_armv7_merlin.tar.gz MlClash/version)" = "3.2.1"
-          test "$(sha256sum dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1 | awk '{print $1}')" = "b842f4ec34bec1532971bcf48b7e24d8c4813b180cb0fd9095a472dd86b82861"
+          test "$(shasum -a 256 dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1 | awk '{print $1}')" = "b842f4ec34bec1532971bcf48b7e24d8c4813b180cb0fd9095a472dd86b82861"
 
       - uses: actions/upload-artifact@v4
         with:
