@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2034 # 本文件由构建/安装脚本 source，常量由调用方消费。
 # 单一来源：构建、打包、安装器和测试共享的内核供应链固定值。
 
 MLCLASH_KERNEL_VERSION=v1.19.35

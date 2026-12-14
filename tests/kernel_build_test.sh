@@ -135,9 +135,9 @@ grep -Eq "kernelBuildInfoSHA256[[:space:]]+= \"$MLCLASH_KERNEL_BUILDINFO_SHA256\
 pass "面板在线更新与固定清单一致"
 
 # 构建工具链只能使用归档+解压后二进制两级登记值，且环境必须从空环境构造。
-grep -Fq 'kb_require_sha256 "$GO" "$GO_BINARY_SHA"' "$PROJ/tools/build-kernel-official.sh" ||
+grep -Fq "kb_require_sha256 \"\$GO\" \"\$GO_BINARY_SHA\"" "$PROJ/tools/build-kernel-official.sh" ||
 	fail "缓存 Go 未校验二进制 SHA"
-grep -Fq 'kb_require_sha256 "$UPX" "$UPX_BINARY_SHA"' "$PROJ/tools/build-kernel-official.sh" ||
+grep -Fq "kb_require_sha256 \"\$UPX\" \"\$UPX_BINARY_SHA\"" "$PROJ/tools/build-kernel-official.sh" ||
 	fail "UPX/MLCLASH_UPX_BIN 未校验二进制 SHA"
 grep -Fq 'verify_go_tree' "$PROJ/tools/build-kernel-official.sh" ||
 	fail "Go 工具链未做整树复验"
@@ -168,9 +168,9 @@ for installer in \
 		fail "安装器仍从可写包 manifest 读取信任值：$installer"
 	fi
 done
-grep -Fq '${MLCLASH_TRUSTED_KERNEL_SHA256:-}' "$PROJ/plugin/scripts/setup.sh" ||
+grep -Fq "\${MLCLASH_TRUSTED_KERNEL_SHA256:-}" "$PROJ/plugin/scripts/setup.sh" ||
 	fail "setup 未要求安装器注入的信任根"
-grep -Fq '${MLCLASH_TRUSTED_BUILDINFO_SHA256:-}' "$PROJ/plugin/scripts/setup.sh" ||
+grep -Fq "\${MLCLASH_TRUSTED_BUILDINFO_SHA256:-}" "$PROJ/plugin/scripts/setup.sh" ||
 	fail "setup 未要求安装器注入的 buildinfo 信任根"
 grep -Fq 'scripts/runtime_paths.sh' "$PROJ/plugin/scripts/setup.sh" ||
 	fail "setup 未加载共享固件工具探针"
