@@ -80,15 +80,7 @@ func (a *App) ensureRuleProviderYAML() bool {
 	if n == 0 {
 		return false
 	}
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, []byte(body.String()), 0o644); err != nil {
-		return false
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return false
-	}
-	return true
+	return writeFileAtomic(dst, []byte(body.String()), 0o644) == nil
 }
 
 // ensureRuleSet 检查国内 IP 列表是否存在；缺失时退化为不做国内直连。

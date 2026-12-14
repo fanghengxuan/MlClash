@@ -132,12 +132,14 @@ func (a *App) restoreBackup(b *BackupBundle) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			continue
 		}
-		_ = os.WriteFile(path, []byte(content), 0o600)
+		if err := writeFileAtomic(path, []byte(content), 0o600); err != nil {
+			a.addLog("warning", "恢复节点文件失败："+err.Error())
+		}
 	}
 	if strings.TrimSpace(b.Rules) != "" {
 		rulesDir := filepath.Join(a.dataDir, "rules")
 		if err := os.MkdirAll(rulesDir, 0o755); err == nil {
-			_ = os.WriteFile(filepath.Join(rulesDir, "meta.json"), []byte(b.Rules), 0o600)
+			_ = writeFileAtomic(filepath.Join(rulesDir, "meta.json"), []byte(b.Rules), 0o600)
 		}
 	}
 

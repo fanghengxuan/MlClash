@@ -5,6 +5,11 @@
 
 DIR=$(cd "$(dirname "$0")/.." && pwd)
 module=mlclash
+[ -r "$DIR/scripts/runtime_paths.sh" ] || {
+	echo "安装包缺少 scripts/runtime_paths.sh，拒绝继续" >&2
+	exit 1
+}
+. "$DIR/scripts/runtime_paths.sh"
 
 [ -f /koolshare/scripts/base.sh ] && . /koolshare/scripts/base.sh 2>/dev/null
 PATH=/koolshare/bin:/bin:/usr/bin:/sbin:/usr/sbin
@@ -24,11 +29,46 @@ fail() {
 	exit 1
 }
 
+for _trusted in \
+	"${MLCLASH_TRUSTED_KERNEL_SHA256:-}" "${MLCLASH_TRUSTED_KERNEL_SIZE:-}" \
+	"${MLCLASH_TRUSTED_BUILDINFO_SHA256:-}" "${MLCLASH_TRUSTED_KERNEL_COMMIT:-}" \
+	"${MLCLASH_TRUSTED_KERNEL_TAGS:-}" "${MLCLASH_TRUSTED_KERNEL_GO_VERSION:-}"; do
+	[ -n "$_trusted" ] || { echo "安装器缺少内核信任根，拒绝继续" >&2; exit 1; }
+done
+
+ml_setup_sha256() {
+	mlclash_sha256_file "$1"
+}
+
+ml_setup_verify_kernel() {
+	_kernel=$1
+	_info=$2
+	[ -f "$_kernel" ] && [ -f "$_info" ] || return 1
+	[ "$(wc -c <"$_kernel" | tr -d ' ')" = "$MLCLASH_TRUSTED_KERNEL_SIZE" ] || return 1
+	_kernel_hash=$(ml_setup_sha256 "$_kernel") || return 1
+	_info_hash=$(ml_setup_sha256 "$_info") || return 1
+	[ "$_kernel_hash" = "$MLCLASH_TRUSTED_KERNEL_SHA256" ] || return 1
+	[ "$_info_hash" = "$MLCLASH_TRUSTED_BUILDINFO_SHA256" ] || return 1
+	grep -Fq "go_version=go${MLCLASH_TRUSTED_KERNEL_GO_VERSION}" "$_info" || return 1
+	grep -Fq "	build	-tags=${MLCLASH_TRUSTED_KERNEL_TAGS}" "$_info" || return 1
+	grep -Fq "	build	CGO_ENABLED=0" "$_info" || return 1
+	grep -Fq "	build	GOOS=linux" "$_info" || return 1
+	grep -Fq "	build	GOARCH=arm" "$_info" || return 1
+	grep -Fq "	build	GOARM=7" "$_info" || return 1
+	grep -Fq "	build	vcs.revision=${MLCLASH_TRUSTED_KERNEL_COMMIT}" "$_info" || return 1
+	grep -Fq "	build	vcs.modified=false" "$_info" || return 1
+}
+
 DBUS=""
 for c in /koolshare/bin/dbus /usr/bin/dbus /usr/sbin/dbus /bin/dbus /jffs/koolshare/bin/dbus; do
 	[ -x "$c" ] && { DBUS=$c; break; }
 done
-[ -z "$DBUS" ] && DBUS=$(command -v dbus 2>/dev/null)
+if [ -z "$DBUS" ]; then
+	DBUS=$(mlclash_find_tool dbus) || DBUS=""
+fi
+if [ -z "$DBUS" ] && type dbus >/dev/null 2>&1; then
+	DBUS=dbus
+fi
 
 DATA=/koolshare/mlclash
 OLD_DATA=/koolshare/mihomo
@@ -104,11 +144,18 @@ rollback() {
 	if [ "$MIGRATED" = "1" ] && [ -d "$DATA" ] && [ ! -e "$OLD_DATA" ]; then
 		mv "$DATA" "$OLD_DATA" 2>/dev/null && mm_log "数据已移回 $OLD_DATA"
 	fi
-	for f in mihomo mihomo-panel; do
-		[ -e "$BACKUP_DIR/old/$f" ] && mv -f "$BACKUP_DIR/old/$f" "/koolshare/bin/$f"
+	for f in mihomo mihomo.buildinfo mihomo.sha256; do
+		if [ -e "$BACKUP_DIR/old/$f" ]; then
+			mv -f "$BACKUP_DIR/old/$f" "/koolshare/bin/$f"
+		elif [ -e "$BACKUP_DIR/current/$f" ]; then
+			mv -f "$BACKUP_DIR/current/$f" "/koolshare/bin/$f"
+		else
+			rm -f "/koolshare/bin/$f" 2>/dev/null
+		fi
 	done
-	for f in mihomo mlclash-panel; do
+	for f in mlclash-panel mihomo-panel; do
 		[ -e "$BACKUP_DIR/current/$f" ] && mv -f "$BACKUP_DIR/current/$f" "/koolshare/bin/$f"
+		[ -e "$BACKUP_DIR/old/$f" ] && mv -f "$BACKUP_DIR/old/$f" "/koolshare/bin/$f"
 	done
 	KDEST=$DATA
 	[ "$MIGRATED" = "1" ] && KDEST=$OLD_DATA
@@ -137,11 +184,13 @@ mm_log "复制 mihomo 内核与面板程序，请稍候"
 # 先把旧二进制挪到 RAM(/tmp)，立刻腾出 jffs 空间：
 # jffs2 在剩余空间碎片化时，即使 df 显示还有十几 MB，写入大文件也可能报
 # "No space left on device"。挪走旧文件后峰值只需一份新文件的大小。
-for f in mihomo mihomo-panel; do
+for f in mihomo mihomo.buildinfo mihomo.sha256 mihomo-panel; do
 	[ -e "/koolshare/bin/$f" ] && mv -f "/koolshare/bin/$f" "$BACKUP_DIR/old/$f" 2>/dev/null
 done
 [ -e "$PANEL" ] && mv -f "$PANEL" "$BACKUP_DIR/current/mlclash-panel" 2>/dev/null
 [ -e /koolshare/bin/mihomo ] && mv -f /koolshare/bin/mihomo "$BACKUP_DIR/current/mihomo" 2>/dev/null
+[ -e /koolshare/bin/mihomo.buildinfo ] && mv -f /koolshare/bin/mihomo.buildinfo "$BACKUP_DIR/current/mihomo.buildinfo" 2>/dev/null
+[ -e /koolshare/bin/mihomo.sha256 ] && mv -f /koolshare/bin/mihomo.sha256 "$BACKUP_DIR/current/mihomo.sha256" 2>/dev/null
 
 # 旧内核备份搬走，避免升级峰值叠加
 if [ -d "$DATA/kernel" ]; then
@@ -168,13 +217,38 @@ mm_log "安装前 jffs 剩余：${FREE_NOW:-未知}KB"
 HAVE_KERNEL=0
 if [ -f "${DIR}/bin/mihomo" ]; then
 	HAVE_KERNEL=1
-	install_file "${DIR}/bin/mihomo" /koolshare/bin/mihomo || fail "复制 mihomo 失败（jffs 空间不足或文件被占用）"
+	ml_setup_verify_kernel "${DIR}/bin/mihomo" "${DIR}/bin/mihomo.buildinfo" ||
+		fail "内核供应链校验失败"
+	stage_kernel="/koolshare/bin/.mihomo.kernel.stage.$$"
+	stage_info="/koolshare/bin/.mihomo.buildinfo.stage.$$"
+	rm -f "$stage_kernel" "$stage_info" 2>/dev/null
+	cp -f "${DIR}/bin/mihomo" "$stage_kernel" || fail "复制 mihomo stage 失败"
+	cp -f "${DIR}/bin/mihomo.buildinfo" "$stage_info" || fail "复制 buildinfo stage 失败"
+	chmod 755 "$stage_kernel" 2>/dev/null
+	chmod 644 "$stage_info" 2>/dev/null
+	ml_setup_verify_kernel "$stage_kernel" "$stage_info" ||
+		fail "目的目录 stage 内核摘要或 buildinfo 复验失败"
+	actual_kernel_sha=$(ml_setup_sha256 "$stage_kernel") || fail "计算 stage kernel SHA 失败"
+	actual_info_sha=$(ml_setup_sha256 "$stage_info") || fail "计算 stage buildinfo SHA 失败"
+	mv -f "$stage_kernel" /koolshare/bin/mihomo || fail "提交 kernel stage 失败"
+	if ! mv -f "$stage_info" /koolshare/bin/mihomo.buildinfo; then
+		rm -f "$stage_kernel" "$stage_info" 2>/dev/null
+		fail "提交 buildinfo stage 失败，回滚旧 kernel+buildinfo"
+	fi
+	ml_setup_verify_kernel /koolshare/bin/mihomo /koolshare/bin/mihomo.buildinfo ||
+		fail "安装完成后的 kernel/buildinfo 最终复验失败"
+	record_tmp="/koolshare/bin/.mihomo.sha256.stage.$$"
+	printf 'kernel=%s\nbuildinfo=%s\n' "$actual_kernel_sha" "$actual_info_sha" >"$record_tmp" ||
+		fail "写实际 SHA 记录失败"
+	mv -f "$record_tmp" /koolshare/bin/mihomo.sha256 || fail "提交实际 SHA 记录失败"
 else
 	mm_log "本安装包不含内核，跳过内核安装（稍后在面板里下载或上传）"
 fi
 install_file "${DIR}/bin/mlclash-panel" "$PANEL" || fail "复制面板失败（jffs 空间不足或文件被占用）"
 chmod 755 "$PANEL" 2>/dev/null
 [ -f /koolshare/bin/mihomo ] && chmod 755 /koolshare/bin/mihomo 2>/dev/null
+[ -f /koolshare/bin/mihomo.buildinfo ] && chmod 644 /koolshare/bin/mihomo.buildinfo 2>/dev/null
+[ -f /koolshare/bin/mihomo.sha256 ] && chmod 644 /koolshare/bin/mihomo.sha256 2>/dev/null
 
 # 内核自检：架构不对 / 文件损坏时立刻中止，避免装完变砖
 if [ "$HAVE_KERNEL" = "1" ]; then
@@ -199,6 +273,9 @@ fi
 mm_log "安装控制脚本与网页"
 cp -f "${DIR}/scripts/mlclash_ctl.sh" /koolshare/scripts/mlclash_ctl.sh
 chmod 755 /koolshare/scripts/mlclash_ctl.sh
+cp -f "${DIR}/scripts/runtime_paths.sh" /koolshare/scripts/runtime_paths.sh ||
+	fail "复制固件运行时工具库失败"
+chmod 644 /koolshare/scripts/runtime_paths.sh
 # 软件中心的「卸载」按钮会调用 /koolshare/scripts/uninstall_<module>.sh
 cp -f "${DIR}/uninstall.sh" "/koolshare/scripts/uninstall_${module}.sh"
 chmod 755 "/koolshare/scripts/uninstall_${module}.sh"

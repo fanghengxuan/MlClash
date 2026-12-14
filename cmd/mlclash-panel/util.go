@@ -43,24 +43,107 @@ func writeJSONAtomic(path string, v any) error {
 	return writeFileAtomic(path, b, 0o600)
 }
 
-// stageMetadataJSON writes a private sibling of the destination. The janitor
-// can remove *.tmp files while an API request is preparing a save.
+type atomicFileOps struct {
+	syncFile func(*os.File) error
+	rename   func(string, string) error
+	syncDir  func(string) error
+}
+
+var defaultAtomicFileOps = atomicFileOps{
+	syncFile: func(f *os.File) error { return f.Sync() },
+	rename:   os.Rename,
+	syncDir:  syncDirectory,
+}
+
+func syncDirectory(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	// Windows does not support fsync on directory handles. Keep reporting
+	// close errors, and keep filesystem sync errors on platforms that do
+	// support directory fsync.
+	if syncErr != nil && strings.Contains(strings.ToLower(syncErr.Error()), "invalid argument") {
+		syncErr = nil
+	}
+	return errors.Join(syncErr, f.Close())
+}
+
+// stageAtomicFileWithOps writes and fsyncs a uniquely named sibling. Callers
+// may validate the complete candidate before publishing it with rename.
+func stageAtomicFileWithOps(path string, b []byte, perm os.FileMode, ops atomicFileOps) (string, error) {
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	f, err := os.CreateTemp(dir, "."+base+".stage-")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	discard := true
+	defer func() {
+		if discard {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(perm); err != nil {
+		return "", err
+	}
+	for len(b) > 0 {
+		n, writeErr := f.Write(b)
+		if writeErr != nil {
+			return "", writeErr
+		}
+		if n == 0 {
+			return "", io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	if err := ops.syncFile(f); err != nil {
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	discard = false
+	return tmp, nil
+}
+
+func publishAtomicStageWithOps(tmp, path string, ops atomicFileOps) error {
+	if err := ops.rename(tmp, path); err != nil {
+		return err
+	}
+	return ops.syncDir(filepath.Dir(path))
+}
+
+func stageAtomicFile(path string, b []byte, perm os.FileMode) (string, error) {
+	return stageAtomicFileWithOps(path, b, perm, defaultAtomicFileOps)
+}
+
+func publishAtomicStage(tmp, path string) error {
+	return publishAtomicStageWithOps(tmp, path, defaultAtomicFileOps)
+}
+
+func writeFileAtomicWithOps(path string, b []byte, perm os.FileMode, ops atomicFileOps) error {
+	tmp, err := stageAtomicFileWithOps(path, b, perm, ops)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	return publishAtomicStageWithOps(tmp, path, ops)
+}
+
+func writeFileAtomic(path string, b []byte, perm os.FileMode) error {
+	return writeFileAtomicWithOps(path, b, perm, defaultAtomicFileOps)
+}
+
+// stageMetadataJSON writes a private, durable sibling of the destination.
 func stageMetadataJSON(path string, v any) (string, error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".stage-")
-	if err != nil {
-		return "", err
-	}
-	_, writeErr := f.Write(b)
-	closeErr := f.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = os.Remove(f.Name())
-		return "", errors.Join(writeErr, closeErr)
-	}
-	return f.Name(), nil
+	return stageAtomicFile(path, b, 0o600)
 }
 
 // replaceMetadataJSON keeps the caller's existing save point and error contract.
@@ -70,15 +153,34 @@ func replaceMetadataJSON(path string, v any) error {
 		return err
 	}
 	defer os.Remove(tmp)
-	return os.Rename(tmp, path)
+	return publishAtomicStage(tmp, path)
 }
 
-func writeFileAtomic(path string, b []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, perm); err != nil {
-		return err
+type atomicSidecar struct {
+	path string
+	body []byte
+	perm os.FileMode
+}
+
+func backupAtomicTarget(stage, path string) (string, error) {
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
 	}
-	return os.Rename(tmp, path)
+	if err != nil {
+		return "", err
+	}
+	backup := stage + ".old"
+	if err := os.Link(path, backup); err == nil {
+		return backup, syncDirectory(filepath.Dir(path))
+	}
+	// Some router filesystems do not support hard links. The old file remains
+	// untouched while this durable fallback copy is made.
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return stageAtomicFile(path, body, fi.Mode().Perm())
 }
 
 func readJSON(path string, v any) error {

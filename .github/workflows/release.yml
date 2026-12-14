@@ -6,7 +6,7 @@ on:
       version:
         description: '插件版本（需与 plugin/version 一致，如 3.0.0）'
         required: true
-        default: '3.0.0'
+        default: '3.2.1'
       attach:
         description: '附加到已有 Release（v<version>），否则只上传 artifact'
         type: boolean
@@ -26,7 +26,24 @@ jobs:
           go-version: '1.23'
           cache: false
 
-      - name: 构建安装包（内核取自 fanghengxuan/mihomo 的 slim release）
+      - name: 校验发布版本
+        run: |
+          test "$(cat plugin/version)" = "${{ inputs.version }}"
+          test "${{ inputs.version }}" = "3.2.1"
+
+      - name: 拒绝覆盖已有 Release tag
+        if: ${{ inputs.attach }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ./tools/check-release-tag.sh "${{ inputs.version }}"
+
+      - name: 构建并验证固定官方内核
+        run: |
+          chmod +x tools/build-kernel-official.sh
+          ./tools/build-kernel-official.sh
+
+      - name: 构建安装包
         run: |
           chmod +x build.sh
           ./build.sh 2>&1 | tail -20
@@ -38,14 +55,27 @@ jobs:
 
       - name: 产出校验值
         run: |
+          cp .cache/kernel/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1 dist/
+          cp .cache/kernel/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1.sha256 dist/
+          cp .cache/kernel/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12.buildinfo dist/
           cd dist && ls -l
-          for f in MlClash_*.tar.gz; do sha256sum "$f" > "$f.sha256"; done
+          for f in MlClash_*.tar.gz mihomo-linux-armv7-*-upx5.3.1; do
+            sha256sum "$f" > "$f.sha256"
+          done
           cat *.sha256
+
+      - name: 复验新版本与包内固定内核
+        run: |
+          test "$(tar -xOzf dist/MlClash_${{ inputs.version }}_armv7_koolshare.tar.gz mlclash/version)" = "3.2.1"
+          test "$(tar -xOzf dist/MlClash_${{ inputs.version }}_armv7_merlin.tar.gz MlClash/version)" = "3.2.1"
+          test "$(sha256sum dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1 | awk '{print $1}')" = "b842f4ec34bec1532971bcf48b7e24d8c4813b180cb0fd9095a472dd86b82861"
 
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ inputs.version }}
-          path: dist/MlClash_*
+          path: |
+            dist/MlClash_*
+            dist/mihomo-linux-armv7-*
 
       - name: 附加到 Release
         if: ${{ inputs.attach }}
@@ -53,12 +83,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="v${{ inputs.version }}"
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --title "$tag" --notes "由 CI 构建的安装包"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "拒绝覆盖已存在的 Release：$tag" >&2
+            exit 1
           fi
+          gh release create "$tag" --title "$tag" --notes "由 CI 构建的安装包"
           gh release upload "$tag" \
             "dist/MlClash_${{ inputs.version }}_armv7_koolshare.tar.gz" \
             "dist/MlClash_${{ inputs.version }}_armv7_koolshare.tar.gz.sha256" \
             "dist/MlClash_${{ inputs.version }}_armv7_merlin.tar.gz" \
             "dist/MlClash_${{ inputs.version }}_armv7_merlin.tar.gz.sha256" \
-            --clobber
+            "dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1" \
+            "dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1.sha256" \
+            "dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12.buildinfo"

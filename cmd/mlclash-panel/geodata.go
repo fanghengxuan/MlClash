@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -73,10 +74,6 @@ func (a *App) loadGeoMeta() GeoDataMeta {
 	return m
 }
 
-func (a *App) saveGeoMeta(m GeoDataMeta) {
-	_ = writeJSONAtomic(a.geoSiteMetaPath(), m)
-}
-
 func fileSignature(path string) string {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -90,6 +87,9 @@ func (a *App) geoSiteReady() bool {
 	fi, err := os.Stat(a.geoSitePath())
 	if err != nil || fi.IsDir() || fi.Size() < geoSiteMinBytes || fi.Size() > geoSiteMaxBytes {
 		return false
+	}
+	if _, present, valid := atomicManifestGeneration(a.geoSitePath()); present {
+		return valid
 	}
 	b, err := os.ReadFile(a.geoSiteStampPath())
 	if err != nil {
@@ -113,6 +113,7 @@ func (a *App) geoSiteStatus() map[string]any {
 	if err == nil && !fi.IsDir() {
 		st["size"] = fi.Size()
 	}
+	addRuleResourceRuntime(st, a.ruleResourceRuntime(ruleGeoSite))
 	return st
 }
 
@@ -143,6 +144,22 @@ func (a *App) geoSiteDue() bool {
 
 // validateGeoSite 用最小配置让内核真正加载我们依赖的 geosite 标签，确认文件可用。
 func (a *App) validateGeoSite() (int, error) {
+	return a.validateGeoSiteFile(a.geoSitePath())
+}
+
+func (a *App) validateGeoSiteFile(candidate string) (int, error) {
+	probeDir, err := os.MkdirTemp(a.dataDir, ".geosite-validate-")
+	if err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(probeDir)
+	candidate, err = filepath.Abs(candidate)
+	if err != nil {
+		return 0, err
+	}
+	if err := os.Symlink(candidate, filepath.Join(probeDir, geoSiteFileName)); err != nil {
+		return 0, err
+	}
 	probe := map[string]any{
 		"mixed-port":          0,
 		"redir-port":          0,
@@ -164,7 +181,7 @@ func (a *App) validateGeoSite() (int, error) {
 	if err := writeJSONAtomic(probePath, probe); err != nil {
 		return 0, err
 	}
-	out, err := run(90*time.Second, a.mihomoPath, "-t", "-d", a.dataDir, "-f", probePath)
+	out, err := run(90*time.Second, a.mihomoPath, "-t", "-d", probeDir, "-f", probePath)
 	if err != nil {
 		return 0, fmt.Errorf("geosite.dat 校验失败：%s", tail(out, 400))
 	}
@@ -229,13 +246,27 @@ func (a *App) ensureGeoSiteLocked(force bool) error {
 		a.prog("geosite", "域名规则", "check", "校验已有 geosite.dat…", false, false)
 		count, err := a.validateGeoSite()
 		if err == nil {
-			_ = os.WriteFile(a.geoSiteStampPath(), []byte(fileSignature(path)), 0o600)
+			body, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return readErr
+			}
 			m := a.loadGeoMeta()
 			m.Size, m.Count = fi.Size(), count
 			if m.Source == "" {
 				m.Source = "本地已有文件"
 			}
-			a.saveGeoMeta(m)
+			metaBody, marshalErr := json.Marshal(m)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if err := publishValidatedFile(a.dataDir, path, body, 0o644, a.geoSiteReady, func(candidate string) ([]atomicSidecar, error) {
+				return []atomicSidecar{
+					{path: a.geoSiteStampPath(), body: []byte(fileSignature(candidate)), perm: 0o600},
+					{path: a.geoSiteMetaPath(), body: metaBody, perm: 0o600},
+				}, nil
+			}); err != nil {
+				return fmt.Errorf("提交已有 geosite 代失败：%v", err)
+			}
 			return nil
 		}
 		a.addLog("warning", "已有 geosite.dat 校验失败，尝试重新下载："+err.Error())
@@ -253,39 +284,29 @@ func (a *App) ensureGeoSiteLocked(force bool) error {
 			lastErr = fmt.Errorf("%s: 文件大小异常 %d", src, len(body))
 			continue
 		}
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, body, 0o644); err != nil {
+		var count int
+		err = publishValidatedFile(a.dataDir, path, body, 0o644, a.geoSiteReady, func(candidate string) ([]atomicSidecar, error) {
+			var verr error
+			count, verr = a.validateGeoSiteFile(candidate)
+			if verr != nil {
+				return nil, verr
+			}
+			meta := GeoDataMeta{UpdatedAt: time.Now().Unix(), Source: src, Size: int64(len(body)), Count: count}
+			metaBody, marshalErr := json.Marshal(meta)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			return []atomicSidecar{
+				{path: a.geoSiteStampPath(), body: []byte(fileSignature(candidate)), perm: 0o600},
+				{path: a.geoSiteMetaPath(), body: metaBody, perm: 0o600},
+			}, nil
+		})
+		if err != nil {
 			lastErr = err
 			continue
 		}
-		old := path + ".old"
-		_ = os.Remove(old)
-		if hasFile {
-			_ = os.Rename(path, old)
-		}
-		if err := os.Rename(tmp, path); err != nil {
-			_ = os.Remove(tmp)
-			if fileExists(old) {
-				_ = os.Rename(old, path)
-			}
-			lastErr = err
-			continue
-		}
-		count, verr := a.validateGeoSite()
-		if verr != nil {
-			_ = os.Remove(path)
-			if fileExists(old) {
-				_ = os.Rename(old, path)
-			}
-			lastErr = verr
-			continue
-		}
-		_ = os.Remove(old)
-		_ = os.WriteFile(a.geoSiteStampPath(), []byte(fileSignature(path)), 0o600)
-		meta := GeoDataMeta{UpdatedAt: time.Now().Unix(), Source: src, Size: int64(len(body)), Count: count}
-		a.saveGeoMeta(meta)
-		a.prog("geosite", "域名规则", "done", fmt.Sprintf("域名规则已更新：%d 条", count), true, false)
-		a.addLog("info", fmt.Sprintf("国内域名规则已更新：%d 条（来源 %s）", count, src))
+		a.prog("geosite", "域名规则", "done", fmt.Sprintf("域名规则文件已下载并通过校验：%d 条", count), true, false)
+		a.addLog("info", fmt.Sprintf("国内域名规则文件已下载并通过校验：%d 条（来源 %s）", count, src))
 		return nil
 	}
 	msg := "下载失败"
@@ -343,8 +364,6 @@ func (a *App) loadGeoIPMeta() GeoDataMeta {
 	return m
 }
 
-func (a *App) saveGeoIPMeta(m GeoDataMeta) { _ = writeJSONAtomic(a.geoIPMetaPath(), m) }
-
 // validMMDB 以 MaxMind DB 的元数据标记做完整性校验，挡住错误页/截断文件。
 func validMMDB(b []byte) bool {
 	if len(b) < geoIPMinBytes || len(b) > geoIPMaxBytes {
@@ -361,6 +380,9 @@ func (a *App) geoIPReady() bool {
 	fi, err := os.Stat(a.geoIPPath())
 	if err != nil || fi.IsDir() || fi.Size() < geoIPMinBytes || fi.Size() > geoIPMaxBytes {
 		return false
+	}
+	if _, present, valid := atomicManifestGeneration(a.geoIPPath()); present {
+		return valid
 	}
 	b, err := os.ReadFile(a.geoIPStampPath())
 	if err != nil {
@@ -382,6 +404,7 @@ func (a *App) geoIPStatus() map[string]any {
 	if err == nil && !fi.IsDir() {
 		st["size"] = fi.Size()
 	}
+	addRuleResourceRuntime(st, a.ruleResourceRuntime(ruleGeoIP))
 	return st
 }
 
@@ -428,13 +451,23 @@ func (a *App) ensureGeoIPLocked(force bool) error {
 	if !force && hasFile {
 		body, err := os.ReadFile(path)
 		if err == nil && validMMDB(body) {
-			_ = os.WriteFile(a.geoIPStampPath(), []byte(fileSignature(path)), 0o600)
 			m := a.loadGeoIPMeta()
 			m.Size = fi.Size()
 			if m.Source == "" {
 				m.Source = "本地已有文件"
 			}
-			a.saveGeoIPMeta(m)
+			metaBody, marshalErr := json.Marshal(m)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if err := publishValidatedFile(a.dataDir, path, body, 0o644, a.geoIPReady, func(candidate string) ([]atomicSidecar, error) {
+				return []atomicSidecar{
+					{path: a.geoIPStampPath(), body: []byte(fileSignature(candidate)), perm: 0o600},
+					{path: a.geoIPMetaPath(), body: metaBody, perm: 0o600},
+				}, nil
+			}); err != nil {
+				return fmt.Errorf("提交已有 GEOIP 代失败：%v", err)
+			}
 			return nil
 		}
 	}
@@ -451,30 +484,30 @@ func (a *App) ensureGeoIPLocked(force bool) error {
 			lastErr = fmt.Errorf("%s: 不是有效的 MaxMind MMDB", src)
 			continue
 		}
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, body, 0o644); err != nil {
-			lastErr = err
-			continue
-		}
-		old := path + ".old"
-		_ = os.Remove(old)
-		if hasFile {
-			_ = os.Rename(path, old)
-		}
-		if err := os.Rename(tmp, path); err != nil {
-			_ = os.Remove(tmp)
-			if fileExists(old) {
-				_ = os.Rename(old, path)
+		err = publishValidatedFile(a.dataDir, path, body, 0o644, a.geoIPReady, func(candidate string) ([]atomicSidecar, error) {
+			candidateBody, readErr := os.ReadFile(candidate)
+			if readErr != nil {
+				return nil, readErr
 			}
+			if !validMMDB(candidateBody) {
+				return nil, fmt.Errorf("%s: 不是有效的 MaxMind MMDB", src)
+			}
+			meta := GeoDataMeta{UpdatedAt: time.Now().Unix(), Source: src, Size: int64(len(body))}
+			metaBody, marshalErr := json.Marshal(meta)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			return []atomicSidecar{
+				{path: a.geoIPStampPath(), body: []byte(fileSignature(candidate)), perm: 0o600},
+				{path: a.geoIPMetaPath(), body: metaBody, perm: 0o600},
+			}, nil
+		})
+		if err != nil {
 			lastErr = err
 			continue
 		}
-		_ = os.Remove(old)
-		_ = os.WriteFile(a.geoIPStampPath(), []byte(fileSignature(path)), 0o600)
-		meta := GeoDataMeta{UpdatedAt: time.Now().Unix(), Source: src, Size: int64(len(body))}
-		a.saveGeoIPMeta(meta)
-		a.prog("geoip", "GEOIP 规则", "done", "GEOIP 数据库已更新", true, false)
-		a.addLog("info", fmt.Sprintf("GEOIP 数据库已更新（来源 %s）", src))
+		a.prog("geoip", "GEOIP 规则", "done", "GEOIP 数据库文件已下载并通过校验", true, false)
+		a.addLog("info", fmt.Sprintf("GEOIP 数据库文件已下载并通过校验（来源 %s）", src))
 		return nil
 	}
 	msg := "下载失败"

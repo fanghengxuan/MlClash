@@ -40,6 +40,7 @@
         '<div class="stat-tile"><div class="stat-label">累计上行</div><div class="stat-value" data-c="up">0 B</div><div class="stat-sub">当前连接</div></div>' +
         '<div class="stat-tile"><div class="stat-label">累计下行</div><div class="stat-value" data-c="down">0 B</div><div class="stat-sub">当前连接</div></div>' +
       '</div>' +
+      '<div class="conn-fd hidden" data-c="fd" role="status"></div>' +
       '<div class="toolbar">' +
         '<label class="search">' + MM.icon('search') +
           '<input type="search" data-c="search" placeholder="搜索主机 / 规则 / 链路" aria-label="搜索连接" autocomplete="off" spellcheck="false">' +
@@ -62,6 +63,7 @@
       count: root.querySelector('[data-c="count"]'),
       up: root.querySelector('[data-c="up"]'),
       down: root.querySelector('[data-c="down"]'),
+      fd: root.querySelector('[data-c="fd"]'),
       search: root.querySelector('[data-c="search"]'),
       clear: root.querySelector('[data-c="clear"]'),
       closeAll2: root.querySelector('[data-c="closeAll2"]'),
@@ -169,6 +171,7 @@
     var stopped = c.err === '内核未运行' || (known && !running);
 
     renderStats(c, stopped, known);
+    renderFDStatus();
     renderError(c);
     setText(refs.updated, c.at ? '更新于 ' + MM.fmt.clock(c.at / 1000) : '—');
     refs.closeAll2.disabled = closeAllBusy;
@@ -229,6 +232,49 @@
     setText(refs.count, String(stopped ? 0 : (Number(c.count) || 0)));
     setText(refs.up, stopped ? '0 B' : MM.fmt.bytes(c.up || 0));
     setText(refs.down, stopped ? '0 B' : MM.fmt.bytes(c.down || 0));
+  }
+
+  function renderFDStatus() {
+    var engine = (state().status && state().status.engine) || {};
+    var fd = engine.fd || null;
+    if (!fd) {
+      refs.fd.classList.add('hidden');
+      refs.fd.textContent = '';
+      return;
+    }
+    if (fd.state !== 'observed') {
+      var labels = {
+        unknown: '不可读取',
+        exited: '进程已退出',
+        unsupported: '当前平台不支持'
+      };
+      var stateText = labels[fd.state] || '不可读取';
+      refs.fd.textContent = '文件描述符状态：' + stateText + (fd.reason ? ' · ' + fd.reason : '');
+      refs.fd.classList.remove('warn', 'unknown');
+      refs.fd.classList.add('unknown');
+      refs.fd.classList.remove('hidden');
+      return;
+    }
+    var open = Number(fd.open);
+    var soft = fd.softUnlimited ? null : Number(fd.softLimit);
+    var hard = fd.hardUnlimited ? null : Number(fd.hardLimit);
+    var text = '文件描述符：' + (Number.isFinite(open) ? open : '—');
+    if (soft !== null && Number.isFinite(soft)) {
+      text += ' / ' + soft;
+      if (Number.isFinite(Number(fd.usageRatio))) {
+        text += '（' + (Number(fd.usageRatio) * 100).toFixed(1) + '%）';
+      }
+    } else {
+      text += ' · 软上限无限制';
+    }
+    if (hard !== null && Number.isFinite(hard)) text += ' · 硬上限 ' + hard;
+    if (fd.nearLimit) {
+      text += '。已接近上限，请减少并发客户端连接；面板不会自动提高系统上限';
+    }
+    refs.fd.textContent = text;
+    refs.fd.classList.toggle('warn', !!fd.nearLimit);
+    refs.fd.classList.remove('unknown');
+    refs.fd.classList.remove('hidden');
   }
 
   function renderError(c) {

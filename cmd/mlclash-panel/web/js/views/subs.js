@@ -190,6 +190,7 @@
         '<span class="tag" data-r="nodes"></span>' +
       '</div>' +
       '<div class="sub-tags" data-r="tags"></div>' +
+      '<div class="sub-import-note hidden" data-r="importNotice"></div>' +
       '<div class="sub-url" data-r="url"></div>' +
       '<div class="sub-error hidden" data-r="error"></div>' +
       '<div class="sub-auto" data-r="auto"></div>' +
@@ -212,6 +213,7 @@
       format: card.querySelector('[data-r="format"]'),
       nodes: card.querySelector('[data-r="nodes"]'),
       tags: card.querySelector('[data-r="tags"]'),
+      importNotice: card.querySelector('[data-r="importNotice"]'),
       url: card.querySelector('[data-r="url"]'),
       error: card.querySelector('[data-r="error"]'),
       auto: card.querySelector('[data-r="auto"]'),
@@ -257,6 +259,16 @@
     if (sub.excludeFilter) addTag(r.tags, '排除 ' + sub.excludeFilter);
     if (!r.tags.children.length) r.tags.classList.add('hidden');
     else r.tags.classList.remove('hidden');
+
+    var importNotice = sub.profileImportNotice;
+    if (importNotice && importNotice.message) {
+      var fields = Array.isArray(importNotice.fields) ? importNotice.fields : [];
+      setText(r.importNotice, importNotice.message + (fields.length ? '：' + fields.join('、') : ''));
+      r.importNotice.classList.remove('hidden');
+    } else {
+      r.importNotice.textContent = '';
+      r.importNotice.classList.add('hidden');
+    }
 
     var url = sub.url || '';
     setText(r.url, url);

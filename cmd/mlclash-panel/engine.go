@@ -47,6 +47,9 @@ type Engine struct {
 	qualityPortUncertain bool
 	// configuredResources 记录最近一次为本代构建并交给核心的规则引用。
 	configuredResources ruleResource
+	// loadedResourceSignatures 是最近一次实际交给 mihomo 的资源文件签名。
+	// 文件随后被替换但配置哈希不变时，它仍指向内核继承的旧数据。
+	loadedResourceSignatures map[ruleResource]string
 	// gen 在登记工作核时递增，intent 在人工操作接管时递增。
 	gen, intent, stopSeq uint64
 	wanted, closing      bool
@@ -221,7 +224,7 @@ func (e *Engine) validateConfig() error {
 		e.setErr("配置校验失败")
 		return fmt.Errorf("配置校验失败：%s", tail(out, 700))
 	}
-	_ = os.WriteFile(stampPath, []byte(stamp), 0o600)
+	_ = writeFileAtomic(stampPath, []byte(stamp), 0o600)
 	return nil
 }
 
@@ -347,6 +350,9 @@ func (e *Engine) reloadLocked(ticket engineTicket, explicit bool, resource commi
 		e.mu.Lock()
 		e.lastCfgHash = newHash
 		e.configuredResources = resources
+		// mihomo may retain Geo matcher caches across PUT /configs. Only a new
+		// kernel start (or a proven cache-refresh operation) advances loaded
+		// resource generations; an ordinary reload does not.
 		e.mu.Unlock()
 		e.app.addLog("info", "配置已热重载")
 	}

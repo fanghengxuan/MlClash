@@ -1,117 +1,40 @@
 package main
 
 import (
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 )
 
-// 内核在线更新来源：本仓库 fork 的 slim 构建
-// （tag 形如 slim-v1.19.33，资产名形如 mihomo-linux-armv7-slim-v1.19.33）
-var (
-	kernelRepo       = "fanghengxuan/mihomo"
-	kernelTagPrefix  = "slim-"
-	kernelAssetHint  = "mihomo-linux-armv7"
-	kernelReleaseAPI = "https://api.github.com/repos/%s/releases?per_page=20"
-	kernelAtomURL    = "https://github.com/%s/releases.atom"
-	kernelAssetFmt   = "https://github.com/%s/releases/download/%s/mihomo-linux-armv7-slim-%s"
-	// 国内直连 GitHub 经常超时，按顺序回退到镜像（都是「前缀 + 原始 URL」形式）
-	kernelMirrors = []string{
-		"https://ghfast.top/",
-		"https://gh-proxy.com/",
-		"https://ghproxy.net/",
-		"https://hub.gitmirror.com/",
-	}
-	kernelAssetURL = "https://api.github.com/repos/%s/releases/assets/%d"
-	maxKernelFetch = int64(96 << 20)
+// 内核在线更新只使用发布工作流产出的固定资产，不再动态信任 fork release。
+const (
+	kernelRepo            = "fanghengxuan/MlClash"
+	kernelReleaseTag      = "v" + panelVersion
+	kernelVersion         = "v1.19.35"
+	kernelAssetName       = "mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1"
+	kernelSHA256          = "b842f4ec34bec1532971bcf48b7e24d8c4813b180cb0fd9095a472dd86b82861"
+	kernelAssetSize       = int64(7919244)
+	kernelDownloadURL     = "https://github.com/" + kernelRepo + "/releases/download/" + kernelReleaseTag + "/" + kernelAssetName
+	kernelBuildInfoName   = "mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12.buildinfo"
+	kernelBuildInfoSHA256 = "bed7e625961c53e8698744ecd6a661f5edb8c11664776515c46684f13e4780e1"
+	kernelBuildInfoSize   = int64(11379)
+	kernelBuildInfoURL    = "https://github.com/" + kernelRepo + "/releases/download/" + kernelReleaseTag + "/" + kernelBuildInfoName
+	maxKernelFetch        = int64(96 << 20)
 )
 
-type kernelRelease struct {
-	Tag         string `json:"tag_name"`
-	Name        string `json:"name"`
-	PublishedAt string `json:"published_at"`
-	Draft       bool   `json:"draft"`
-	Prerelease  bool   `json:"prerelease"`
-	Body        string `json:"body"`
-	Assets      []struct {
-		ID     int64  `json:"id"`
-		Name   string `json:"name"`
-		Size   int64  `json:"size"`
-		APIURL string `json:"url"`
-	} `json:"assets"`
+var kernelMirrors = []string{
+	"https://ghfast.top/",
+	"https://gh-proxy.com/",
+	"https://ghproxy.net/",
+	"https://hub.gitmirror.com/",
 }
 
-// findSlimAsset 从 release 里挑出 armv7 的 slim 资产。
-func findSlimAsset(rel kernelRelease) (name string, size int64, apiURL string, ok bool) {
-	for _, asset := range rel.Assets {
-		n := strings.ToLower(asset.Name)
-		if !strings.Contains(n, kernelAssetHint) {
-			continue
-		}
-		if strings.Contains(n, "checksums") {
-			continue
-		}
-		if strings.HasSuffix(n, ".sha256") || strings.HasSuffix(n, ".txt") {
-			continue
-		}
-		return asset.Name, asset.Size, asset.APIURL, true
-	}
-	return "", 0, "", false
-}
-
-// fetchKernelReleases 直接请求 GitHub API（不走代理：面板自己的外呼不该依赖内核）。
-func (a *App) fetchKernelReleases() ([]kernelRelease, error) {
-	client := a.newHTTPClient(false, false)
-	client.Timeout = 25 * time.Second
-	req, err := http.NewRequest("GET", fmt.Sprintf(kernelReleaseAPI, kernelRepo), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "MlClash/"+panelVersion)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("访问 GitHub 失败：%v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == 403 {
-		return nil, fmt.Errorf("GitHub API 限流（403），稍后再试")
-	}
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("GitHub API 返回 %d", resp.StatusCode)
-	}
-	var list []kernelRelease
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
-		return nil, fmt.Errorf("解析 release 列表失败：%v", err)
-	}
-	return list, nil
-}
-
-// latestSlimRelease 取最新的、带 armv7 资产的 slim release。
-func (a *App) latestSlimRelease() (*kernelRelease, string, int64, string, error) {
-	list, err := a.fetchKernelReleases()
-	if err != nil {
-		return nil, "", 0, "", err
-	}
-	for _, rel := range list {
-		if rel.Draft || !strings.HasPrefix(rel.Tag, kernelTagPrefix) {
-			continue
-		}
-		name, size, apiURL, ok := findSlimAsset(rel)
-		if !ok {
-			continue
-		}
-		r := rel
-		return &r, name, size, apiURL, nil
-	}
-	return nil, "", 0, "", fmt.Errorf("没有找到带 %s 资产的 slim release", kernelAssetHint)
-}
-
-// fetchCandidates 返回依次尝试的 URL：GitHub 直连、各镜像、以及（可选）走本机代理。
+// fetchCandidates 返回依次尝试的 URL：GitHub 直连和各镜像。
 func fetchCandidates(rawURL string) []string {
 	out := []string{rawURL}
 	for _, m := range kernelMirrors {
@@ -120,13 +43,10 @@ func fetchCandidates(rawURL string) []string {
 	return out
 }
 
-// getWithFallback 取一个 URL 的内容；直连失败就换镜像，最后再试「经本机代理」。
-// 返回值带上实际成功的地址，方便日志与排查。
 func (a *App) getWithFallback(rawURL string, maxBytes int64, timeout time.Duration) ([]byte, string, error) {
 	return a.getWithFallbackProgress(rawURL, maxBytes, timeout, nil)
 }
 
-// getWithFallbackProgress 同上，但把下载字节数回调出去（用于进度条）。
 func (a *App) getWithFallbackProgress(rawURL string, maxBytes int64, timeout time.Duration, onProgress func(read, total int64)) ([]byte, string, error) {
 	var lastErr error
 	try := func(u string, viaProxy bool) ([]byte, error) {
@@ -183,7 +103,7 @@ func (a *App) getWithFallbackProgress(rawURL string, maxBytes int64, timeout tim
 			lastErr = err
 		}
 	}
-	// 最后一种手段：借道内核代理（前提是内核在跑，且订阅代理可用）
+	// 最后一种手段：借道当前内核代理（仅在用户已启动内核时）。
 	if a.engine.Running() {
 		if b, err := try(rawURL, true); err == nil && len(b) > 0 {
 			return b, rawURL + "（经本机代理）", nil
@@ -195,73 +115,70 @@ func (a *App) getWithFallbackProgress(rawURL string, maxBytes int64, timeout tim
 	return nil, "", lastErr
 }
 
-// latestSlimFromAtom 用 releases.atom 拿最新 slim tag，再 HEAD 资产拿大小。
-// GitHub 匿名 API 每小时只有 60 次，atom 与资产下载都不限量，更适合设备侧轮询。
-func (a *App) latestSlimFromAtom() (tag, version, assetURL string, size int64, published string, err error) {
-	body, usedURL, ferr := a.getWithFallback(fmt.Sprintf(kernelAtomURL, kernelRepo), 1<<20, 25*time.Second)
-	if ferr != nil {
-		return "", "", "", 0, "", fmt.Errorf("获取版本信息失败：%v", ferr)
+func verifySHA256Bytes(payload []byte, expected string) error {
+	sum := sha256.Sum256(payload)
+	actual := hex.EncodeToString(sum[:])
+	if actual != strings.ToLower(expected) {
+		return fmt.Errorf("内核 SHA-256 不符：%s != %s", actual, expected)
 	}
-	if usedURL != fmt.Sprintf(kernelAtomURL, kernelRepo) {
-		// 镜像成功也照常用，只在日志里留痕
-		a.addLog("info", "版本信息经镜像获取："+usedURL)
-	}
-
-	// 从 <link href=".../releases/tag/<tag>"> 里取第一个 slim-* 的 tag
-	// （atom 的 <title> 是 release 标题，可能带中文，不能当 tag 用）
-	re := regexp.MustCompile(`releases/tag/([^"'<>\s]+)`)
-	for _, m := range re.FindAllStringSubmatch(string(body), -1) {
-		t := strings.TrimSpace(m[1])
-		if strings.HasPrefix(t, kernelTagPrefix) {
-			tag = t
-			break
-		}
-	}
-	if tag == "" {
-		return "", "", "", 0, "", fmt.Errorf("atom 里没有找到 slim-* 版本")
-	}
-	version = strings.TrimPrefix(tag, kernelTagPrefix)
-	assetURL = fmt.Sprintf(kernelAssetFmt, kernelRepo, tag, version)
-
-	// 大小：HEAD 拿不到就留 -1，不影响下载
-	return tag, version, assetURL, size, published, nil
+	return nil
 }
 
-// handleKernelCheck 检查更新：GET /api/kernel/check
+var fixedKernelExpectation = kernelExpectation{
+	KernelSHA256: kernelSHA256, KernelSize: kernelAssetSize,
+	BuildInfoSHA256: kernelBuildInfoSHA256, BuildInfoSize: kernelBuildInfoSize,
+}
+
+func (a *App) downloadVerifiedKernelUpdate(kernelURL, infoURL string, onProgress func(read, total int64)) ([]byte, []byte, string, error) {
+	return a.downloadVerifiedKernelUpdateExpectation(kernelURL, infoURL, fixedKernelExpectation, onProgress)
+}
+
+func (a *App) downloadVerifiedKernelUpdateExpectation(kernelURL, infoURL string, expect kernelExpectation, onProgress func(read, total int64)) ([]byte, []byte, string, error) {
+	raw, usedURL, err := a.getWithFallbackProgress(kernelURL, maxKernelFetch, 3*time.Minute, onProgress)
+	if err != nil {
+		return nil, nil, usedURL, fmt.Errorf("下载 kernel 失败：%w", err)
+	}
+	if expect.KernelSize > 0 && int64(len(raw)) != expect.KernelSize {
+		return nil, nil, usedURL, fmt.Errorf("kernel 大小不符：%d != %d", len(raw), expect.KernelSize)
+	}
+	if err := verifySHA256Bytes(raw, expect.KernelSHA256); err != nil {
+		return nil, nil, usedURL, err
+	}
+	info, _, err := a.getWithFallback(infoURL, 1<<20, 25*time.Second)
+	if err != nil {
+		return nil, nil, usedURL, fmt.Errorf("下载 buildinfo 失败：%w", err)
+	}
+	if expect.BuildInfoSize > 0 && int64(len(info)) != expect.BuildInfoSize {
+		return nil, nil, usedURL, fmt.Errorf("buildinfo 大小不符：%d != %d", len(info), expect.BuildInfoSize)
+	}
+	if err := verifyKernelExpectation(raw, info, expect); err != nil {
+		return nil, nil, usedURL, fmt.Errorf("kernel+buildinfo 验证失败：%w", err)
+	}
+	return raw, info, usedURL, nil
+}
+
+func latestKernelRelease() (tag, version, assetURL string, size int64) {
+	return kernelReleaseTag, kernelVersion, kernelDownloadURL, kernelAssetSize
+}
+
 func (a *App) handleKernelCheck(w http.ResponseWriter, r *http.Request) {
 	cur := a.currentKernelInfo()
-	tag, latest, assetURL, size, published, err := a.latestSlimFromAtom()
-	if err != nil {
-		// 回退到 API（可能被限流）
-		if rel, assetName, apiSize, _, aerr := a.latestSlimRelease(); aerr == nil {
-			tag = rel.Tag
-			latest = strings.TrimPrefix(rel.Tag, kernelTagPrefix)
-			assetURL = "https://github.com/" + kernelRepo + "/releases/download/" + rel.Tag + "/" + assetName
-			size = apiSize
-			published = rel.PublishedAt
-			err = nil
-		} else {
-			writeJSON(w, 200, map[string]any{"ok": false,
-				"error":   err.Error() + "；" + aerr.Error(),
-				"current": cur.Version, "repo": kernelRepo})
-			return
-		}
-	}
-	assetName := "mihomo-linux-armv7-slim-" + latest
-	_ = published
+	tag, latest, assetURL, size := latestKernelRelease()
 	writeJSON(w, 200, map[string]any{
-		"ok":          true,
-		"repo":        kernelRepo,
-		"current":     cur.Version,
-		"latest":      latest,
-		"tag":         tag,
-		"asset":       assetName,
-		"size":        size,
-		"publishedAt": published,
-		"notes":       "slim 构建：with_low_memory，无 gVisor / Tailscale / EasyTier / ZeroTier",
-		"hasUpdate":   !sameVersion(cur.Version, latest),
-		"download":    assetURL,
-		"url":         "https://github.com/" + kernelRepo + "/releases/tag/" + tag,
+		"ok":              true,
+		"repo":            kernelRepo,
+		"current":         cur.Version,
+		"latest":          latest,
+		"tag":             tag,
+		"asset":           kernelAssetName,
+		"sha256":          kernelSHA256,
+		"buildInfoAsset":  kernelBuildInfoName,
+		"buildInfoSha256": kernelBuildInfoSHA256,
+		"size":            size,
+		"notes":           "固定官方 v1.19.35：with_low_memory，无 gVisor / Tailscale / EasyTier / ZeroTier",
+		"hasUpdate":       !sameVersion(cur.Version, latest),
+		"download":        assetURL,
+		"url":             "https://github.com/" + kernelRepo + "/releases/tag/" + tag,
 	})
 }
 
@@ -275,81 +192,75 @@ func sameVersion(current, latest string) bool {
 	return strings.Contains(c, strings.TrimPrefix(l, "v"))
 }
 
-// handleKernelUpdate 在线安装最新 slim 内核：POST /api/kernel/update
+// handleKernelUpdate 下载固定内核资产，严格校验 SHA 后才交给安装流程。
 func (a *App) handleKernelUpdate(w http.ResponseWriter, r *http.Request) {
-	target := a.engine.maintenanceTarget()
+	target := a.kernelMaintenanceTarget()
 	a.kernelMu.Lock()
 	defer a.kernelMu.Unlock()
-
-	tag, version, downloadURL, size, _, err := a.latestSlimFromAtom()
+	lock, err := acquireKernelFileLock(a.kernelLockPath())
 	if err != nil {
-		// 回退 API
-		if rel, assetName, apiSize, _, aerr := a.latestSlimRelease(); aerr == nil {
-			tag = rel.Tag
-			version = strings.TrimPrefix(rel.Tag, kernelTagPrefix)
-			downloadURL = "https://github.com/" + kernelRepo + "/releases/download/" + rel.Tag + "/" + assetName
-			size = apiSize
-			err = nil
+		if errors.Is(err, errKernelUpdateBusy) {
+			writeErr(w, 409, err.Error())
 		} else {
-			writeErr(w, 502, err.Error()+"；"+aerr.Error())
-			return
+			writeErr(w, 500, err.Error())
 		}
+		return
 	}
-	assetName := "mihomo-linux-armv7-slim-" + version
-	if size > maxKernelFetch {
-		writeErr(w, 502, fmt.Sprintf("远端内核 %d 字节，超过 %d 上限", size, maxKernelFetch))
+	defer lock.release()
+	if _, err := a.recoverPendingKernelTransactionsLocked(a.kernelRuntimeOps()); err != nil {
+		writeErr(w, 503, "未决内核事务恢复失败："+err.Error())
 		return
 	}
 
-	a.progPct("kernel", assetName, "download", "开始下载内核…", 0, false, false)
+	tag, _, downloadURL, size := latestKernelRelease()
+	a.progPct("kernel", kernelAssetName, "download", "开始下载固定内核…", 0, false, false)
 	lastPct := -1
-	raw, usedURL, derr := a.getWithFallbackProgress(downloadURL, maxKernelFetch, 3*time.Minute,
+	raw, info, usedURL, err := a.downloadVerifiedKernelUpdate(downloadURL, kernelBuildInfoURL,
 		func(read, total int64) {
 			pct := 0
 			if total > 0 {
 				pct = int(read * 100 / total)
 			}
-			if pct == lastPct || pct%5 != 0 { // 每 5% 报一次，避免刷屏
+			if pct == lastPct || pct%5 != 0 {
 				return
 			}
 			lastPct = pct
-			a.progPct("kernel", assetName, "download",
+			a.progPct("kernel", kernelAssetName, "download",
 				fmt.Sprintf("已下载 %s / %s", humanBytes(read), humanBytes(total)), pct, false, false)
 		})
-	if derr != nil || len(raw) == 0 {
-		if derr == nil {
-			derr = fmt.Errorf("下载内容为空")
-		}
-		writeErr(w, 502, "下载内核失败（已尝试 GitHub 直连与镜像，可稍后重试或手动上传）："+derr.Error())
+	if err != nil {
+		writeErr(w, 502, "下载固定内核失败（已尝试 GitHub 直连与镜像）："+err.Error())
 		return
 	}
 	if usedURL != downloadURL {
-		a.addLog("info", "内核经备用地址下载："+usedURL)
+		a.addLog("info", "固定内核经备用地址下载："+usedURL)
 	}
-	a.progPct("kernel", assetName, "verify", "下载完成，校验内核…", 92, false, false)
-	payload, wasGz, err := maybeGunzip(raw)
+	a.progPct("kernel", kernelAssetName, "verify", "kernel+buildinfo SHA-256 已通过…", 92, false, false)
+
+	payload, _, err := maybeGunzip(raw)
 	if err != nil {
 		writeErr(w, 502, "下载的内容不是有效内核："+err.Error())
 		return
 	}
-
-	a.progPct("kernel", assetName, "install", "写入并重启内核…", 96, false, false)
-	res, ierr := a.installKernelBytes(payload, assetName, target)
+	a.progPct("kernel", kernelAssetName, "install", "写入并重启内核…", 96, false, false)
+	res, ierr := a.installKernelPayloadLocked(payload, info, fixedKernelExpectation, kernelAssetName, target, a.kernelInstallHooksOverride)
 	if ierr != nil {
 		writeErr(w, ierr.code, ierr.msg)
 		return
 	}
-	a.addLog("info", fmt.Sprintf("在线更新内核：%s（%s，%s）", res.Version, assetName,
-		map[bool]string{true: "gzip 解压", false: "原始 ELF"}[wasGz]))
+	a.addLog("info", fmt.Sprintf("在线更新固定内核：%s（%s）", res.Version, kernelAssetName))
 	writeJSON(w, 200, map[string]any{
-		"ok":         res.OK,
-		"message":    res.Message,
-		"version":    res.Version,
-		"tag":        tag,
-		"asset":      assetName,
-		"restarted":  res.Restarted,
-		"rolledBack": res.RolledBack,
-		"error":      res.Error,
-		"kernel":     a.currentKernelInfo(),
+		"ok":              res.OK,
+		"message":         res.Message,
+		"version":         res.Version,
+		"tag":             tag,
+		"asset":           kernelAssetName,
+		"sha256":          kernelSHA256,
+		"buildInfoSha256": kernelBuildInfoSHA256,
+		"size":            size,
+		"restarted":       res.Restarted,
+		"rolledBack":      res.RolledBack,
+		"error":           res.Error,
+		"kernel":          a.currentKernelInfo(),
 	})
 }

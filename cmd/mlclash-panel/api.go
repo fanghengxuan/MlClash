@@ -122,6 +122,7 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 		engine["redirPort"] = s.RedirPort
 		engine["mixedPort"] = s.MixedPort
 		engine["memory"] = mem
+		engine["fd"] = a.readMihomoFDStatus(pi)
 	}
 
 	writeJSON(w, 200, map[string]any{
@@ -341,21 +342,22 @@ func (a *App) handleEngineReload(w http.ResponseWriter, r *http.Request) {
 
 func subDTO(s Sub, reveal bool, globalInterval int) map[string]any {
 	return map[string]any{
-		"id":            s.ID,
-		"name":          s.Name,
-		"url":           maskURL(s.URL, reveal),
-		"interval":      s.Interval,
-		"enabled":       s.Enabled,
-		"nodeCount":     s.NodeCount,
-		"format":        s.Format,
-		"updatedAt":     s.UpdatedAt,
-		"status":        s.Status,
-		"error":         s.Error,
-		"traffic":       s.Traffic,
-		"skipped":       s.Skipped,
-		"autoUpdate":    autoUpdateInfo(s, globalInterval),
-		"includeFilter": s.IncludeFilter,
-		"excludeFilter": s.ExcludeFilter,
+		"id":                  s.ID,
+		"name":                s.Name,
+		"url":                 maskURL(s.URL, reveal),
+		"interval":            s.Interval,
+		"enabled":             s.Enabled,
+		"nodeCount":           s.NodeCount,
+		"format":              s.Format,
+		"updatedAt":           s.UpdatedAt,
+		"status":              s.Status,
+		"error":               s.Error,
+		"traffic":             s.Traffic,
+		"skipped":             s.Skipped,
+		"autoUpdate":          autoUpdateInfo(s, globalInterval),
+		"includeFilter":       s.IncludeFilter,
+		"excludeFilter":       s.ExcludeFilter,
+		"profileImportNotice": s.ProfileImportNotice,
 	}
 }
 
@@ -1266,15 +1268,16 @@ func (a *App) handleImportSub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub := Sub{
-		ID:        "s_" + randomToken(4),
-		Name:      name,
-		URL:       "",
-		Enabled:   true,
-		Format:    res.Format,
-		NodeCount: res.NodeCount,
-		Skipped:   res.Skipped,
-		Status:    "ok",
-		UpdatedAt: time.Now().Unix(),
+		ID:                  "s_" + randomToken(4),
+		Name:                name,
+		URL:                 "",
+		Enabled:             true,
+		Format:              res.Format,
+		ProfileImportNotice: res.ProfileImportNotice,
+		NodeCount:           res.NodeCount,
+		Skipped:             res.Skipped,
+		Status:              "ok",
+		UpdatedAt:           time.Now().Unix(),
 	}
 	if len(res.Errs) > 0 {
 		sub.Error = "部分节点不支持：" + strings.Join(res.Errs, "；")
@@ -1283,7 +1286,7 @@ func (a *App) handleImportSub(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "创建目录失败："+err.Error())
 		return
 	}
-	if err := os.WriteFile(a.providerPath(sub.ID), res.ProviderBytes, 0o600); err != nil {
+	if err := writeFileAtomic(a.providerPath(sub.ID), res.ProviderBytes, 0o600); err != nil {
 		writeErr(w, 500, "写入节点文件失败："+err.Error())
 		return
 	}

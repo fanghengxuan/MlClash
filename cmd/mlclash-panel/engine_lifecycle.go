@@ -234,6 +234,10 @@ func (e *Engine) startLocked(req runRequest) (engineAction, error) {
 	if err := e.validateConfig(); err != nil {
 		return actionFailed, err
 	}
+	resources := configuredRuleResources(control.Rules)
+	// Capture before process start. A later resource update may race with the
+	// new kernel and is conservatively reported as requiring another restart.
+	loadedResources := e.resourceSignatures(resources)
 	// 本地端点已有监听时，不能把其他服务的响应作为新工作核就绪的证据。
 	conn, err := net.DialTimeout("tcp", control.Addr, time.Second)
 	if err == nil {
@@ -307,7 +311,8 @@ func (e *Engine) startLocked(req runRequest) (engineAction, error) {
 	if err == nil {
 		core.ready = true
 		e.lastCfgHash = hash
-		e.configuredResources = configuredRuleResources(control.Rules)
+		e.configuredResources = resources
+		e.loadedResourceSignatures = loadedResources
 	}
 	e.mu.Unlock()
 	if err != nil {
@@ -382,6 +387,7 @@ func (e *Engine) retireCoreLocked() {
 	e.running = false
 	e.lastCfgHash = ""
 	e.configuredResources = 0
+	e.loadedResourceSignatures = nil
 }
 
 func (e *Engine) Stop() error {

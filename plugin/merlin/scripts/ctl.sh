@@ -17,6 +17,11 @@ PANEL=$BIN/mlclash-panel
 CORE=$BIN/mihomo
 RT=${MLCLASH_RUNTIME_DIR:-/tmp/mlclash}
 OLD_RT=${MLCLASH_OLD_RUNTIME_DIR:-/tmp/mihomo}
+[ -r "$BASE/scripts/runtime_paths.sh" ] || {
+	echo "缺少固件运行时工具库：$BASE/scripts/runtime_paths.sh" >&2
+	exit 1
+}
+. "$BASE/scripts/runtime_paths.sh"
 
 mm_log() { echo "【$(date '+%Y-%m-%d %H:%M:%S')】: $*"; }
 
@@ -79,8 +84,9 @@ start_panel() {
 		return 0
 	fi
 	rm -f "$PID"
-	if command -v nohup >/dev/null 2>&1; then
-		MLCLASH_MIHOMO="$CORE" nohup "$PANEL" -listen ":$PORT" -data "$DATA" >>"$LOG" 2>&1 &
+	nohup_bin=$(mlclash_find_tool nohup) || nohup_bin=
+	if [ -n "$nohup_bin" ]; then
+		MLCLASH_MIHOMO="$CORE" "$nohup_bin" "$PANEL" -listen ":$PORT" -data "$DATA" >>"$LOG" 2>&1 &
 	else
 		MLCLASH_MIHOMO="$CORE" "$PANEL" -listen ":$PORT" -data "$DATA" >>"$LOG" 2>&1 &
 	fi
@@ -111,11 +117,13 @@ stop_watchdog() {
 }
 
 clear_iptables() {
-	ipt=$(command -v iptables 2>/dev/null)
-	[ -n "$ipt" ] || return 0
+	ipt=$(mlclash_find_tool iptables) || ipt=
+	ipt6=$(mlclash_find_tool ip6tables) || ipt6=
+	[ -n "$ipt" ] || [ -n "$ipt6" ] || return 0
 	lanif=$(nvram get lan_ifname 2>/dev/null)
 	[ -n "$lanif" ] || lanif=br0
 	# 同时清理 3.0 的 MLCLASH* 与 2.x 的 MIHOMO* 链
+	if [ -n "$ipt" ]; then
 	for chain in MLCLASH MIHOMO; do
 		i=0
 		while [ "$i" -lt 5 ]; do
@@ -140,7 +148,7 @@ clear_iptables() {
 		"$ipt" -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
 		i=$((i + 1))
 	done
-	ipt6=$(command -v ip6tables 2>/dev/null)
+	fi
 	if [ -n "$ipt6" ]; then
 		for chain in MLCLASH6 MLCLASH6_OUT; do
 			i=0
@@ -217,10 +225,12 @@ case "${1:-}" in
 		# 供 nat-start 钩子调用：面板没在跑就什么都不做
 		panel_running || exit 0
 		url="http://127.0.0.1:$PORT/api/iptables/apply"
-		if command -v curl >/dev/null 2>&1; then
-			curl -fsS -m 3 -X POST "$url" >/dev/null 2>&1 || true
-		elif command -v wget >/dev/null 2>&1; then
-			wget -q -T 3 -O /dev/null --post-data='' "$url" >/dev/null 2>&1 || true
+		curl_bin=$(mlclash_find_tool curl) || curl_bin=
+		wget_bin=$(mlclash_find_tool wget) || wget_bin=
+		if [ -n "$curl_bin" ]; then
+			"$curl_bin" -fsS -m 3 -X POST "$url" >/dev/null 2>&1 || true
+		elif [ -n "$wget_bin" ]; then
+			"$wget_bin" -q -T 3 -O /dev/null --post-data='' "$url" >/dev/null 2>&1 || true
 		fi
 		;;
 	status)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -22,6 +23,71 @@ type ParseResult struct {
 	NodeCount     int
 	Skipped       int
 	Errs          []string
+	// ProfileImportNotice explains which profile sections were detected but
+	// do not survive MlClash's node-only provider import.
+	ProfileImportNotice *ProfileImportNotice
+}
+
+const profileImportNoticeMessage = "仅作为节点导入，以下字段不会成为 MlClash 运行配置"
+
+type ProfileImportNotice struct {
+	Message string   `json:"message"`
+	Fields  []string `json:"fields"`
+}
+
+// mihomo file proxy-provider only consumes top-level proxies. Everything else
+// is reported, including legal source/provider/platform metadata.
+var profileConsumedFields = stringSet("proxies")
+
+// Known runtime sections are listed first so the UI remains stable.
+var knownRuntimeUnconsumedFields = []string{
+	"port", "socks-port", "mixed-port", "redir-port", "tproxy-port",
+	"authentication", "mode", "log-level", "allow-lan", "bind-address", "ipv6",
+	"external-controller", "external-ui", "external-ui-name", "external-ui-url",
+	"secret", "interface-name", "routing-mark", "iptables", "ebpf",
+	"rules", "rule-providers", "proxy-groups", "sub-rules",
+	"dns", "sniffer", "tun", "profile", "hosts", "ntp", "listeners", "tunnels",
+	"experimental", "geodata-mode", "geodata-loader", "geo-auto-update", "geox-url",
+	"tcp-concurrent", "unified-delay", "find-process-mode", "global-client-fingerprint",
+	"keep-alive-interval", "keep-alive-idle", "inbound", "outbound",
+}
+
+var (
+	knownLegalUnconsumedFields = []string{
+		"keys", "proxy-providers", "payload", "providers", "nodes", "servers",
+		"name", "description", "version", "homepage", "announcement",
+		"meta", "subscription-userinfo",
+	}
+	profileLegalUnconsumedFields = stringSet(append(
+		append([]string(nil), knownRuntimeUnconsumedFields...),
+		knownLegalUnconsumedFields...,
+	)...)
+)
+
+func stringSet(values ...string) map[string]struct{} {
+	set := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		set[value] = struct{}{}
+	}
+	return set
+}
+
+type profileFieldDisposition uint8
+
+const (
+	profileFieldUnknown profileFieldDisposition = iota
+	profileFieldConsumed
+	profileFieldLegalNotConsumed
+)
+
+func classifyProfileTopLevelField(name string) profileFieldDisposition {
+	if _, ok := profileConsumedFields[name]; ok {
+		return profileFieldConsumed
+	}
+	if _, ok := profileLegalUnconsumedFields[name]; ok {
+		return profileFieldLegalNotConsumed
+	}
+	return profileFieldUnknown
 }
 
 const (
@@ -47,9 +113,10 @@ func ParseSubscription(body []byte) (*ParseResult, error) {
 			filtered, kept = body, total // 全是伪节点时保底，不清空订阅
 		}
 		return &ParseResult{
-			Format:        formatClash,
-			ProviderBytes: filtered,
-			NodeCount:     kept,
+			Format:              formatClash,
+			ProviderBytes:       filtered,
+			NodeCount:           kept,
+			ProfileImportNotice: newProfileImportNotice(body),
 		}, nil
 	}
 
@@ -68,6 +135,70 @@ func ParseSubscription(body []byte) (*ParseResult, error) {
 		snippet = snippet[:160] + "…"
 	}
 	return nil, fmt.Errorf("无法识别的订阅格式（既不是 Clash 配置，也不是节点链接列表）：%s", snippet)
+}
+
+func newProfileImportNotice(body []byte) *ProfileImportNotice {
+	present := topLevelProfileFields(body)
+	fields := make([]string, 0, len(present))
+	for _, name := range knownRuntimeUnconsumedFields {
+		if present[name] {
+			fields = append(fields, name)
+			delete(present, name)
+		}
+	}
+	for _, name := range knownLegalUnconsumedFields {
+		if present[name] {
+			fields = append(fields, name)
+			delete(present, name)
+		}
+	}
+	var extensions []string
+	for name := range present {
+		if classifyProfileTopLevelField(name) != profileFieldConsumed {
+			extensions = append(extensions, name)
+		}
+	}
+	slices.Sort(extensions)
+	fields = append(fields, extensions...)
+	if len(fields) == 0 {
+		return nil
+	}
+	return &ProfileImportNotice{Message: profileImportNoticeMessage, Fields: fields}
+}
+
+func topLevelProfileFields(body []byte) map[string]bool {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
+	present := make(map[string]bool)
+	if len(trimmed) == 0 {
+		return present
+	}
+	if trimmed[0] == '{' {
+		var doc map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &doc) == nil {
+			for name := range doc {
+				present[name] = true
+			}
+		}
+		return present
+	}
+	for _, raw := range strings.Split(string(trimmed), "\n") {
+		line := strings.TrimRight(raw, "\r")
+		if line == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") ||
+			strings.HasPrefix(line, "#") || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "...") {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:colon])
+		if len(key) >= 2 && ((key[0] == '"' && key[len(key)-1] == '"') ||
+			(key[0] == '\'' && key[len(key)-1] == '\'')) {
+			key = key[1 : len(key)-1]
+		}
+		present[key] = true
+	}
+	return present
 }
 
 func isClashConfig(b []byte) bool {

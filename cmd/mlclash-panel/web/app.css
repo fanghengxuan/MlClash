@@ -566,6 +566,7 @@ dialog.dlg-wide .dlg-actions,dialog.dlg-form .dlg-actions{padding:16px 0 0}
 .sub-name{font-size:17px;line-height:22px;font-weight:600;margin-right:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sub-tags{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .sub-url{font-family:var(--font-mono);font-size:12px;line-height:16px;color:var(--on-surface-variant);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sub-import-note{background:var(--warn-bg);color:var(--warn);font-size:12px;line-height:18px;border-radius:12px;padding:8px 10px;word-break:break-word}
 .sub-error{background:var(--err-bg);color:var(--err);font-size:12px;line-height:18px;border-radius:12px;padding:8px 10px;word-break:break-word}
 .sub-auto{font-size:12px;line-height:16px;color:var(--on-surface-variant)}
 .sub-traffic{display:flex;flex-direction:column;gap:6px}
@@ -620,6 +621,9 @@ dialog.dlg-wide .dlg-actions,dialog.dlg-form .dlg-actions{padding:16px 0 0}
 /* ---------- connections ---------- */
 .conn-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px}
 .conn-stats .stat-value{font-size:24px;line-height:30px}
+.conn-fd{margin-bottom:12px;padding:10px 12px;border-radius:var(--r-sm);background:var(--surface-block);color:var(--on-surface-variant);font-size:12px;line-height:18px}
+.conn-fd.unknown{background:var(--surface-block);color:var(--on-surface-variant)}
+.conn-fd.warn{background:var(--warn-bg);color:var(--warn)}
 .conn-table{background:var(--surface-card);border-radius:var(--r-xl)}
 .conn-head{
   position:sticky;top:72px;z-index:9;display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr) minmax(0,1.4fr) 100px 64px 52px;

@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const panelVersion = "3.2.0"
+const panelVersion = "3.2.1"
 
 // panelPort 管理面板监听端口（插件安装脚本与 ASP 都按此端口访问）
 const panelPort = 9380
@@ -48,6 +48,7 @@ type App struct {
 	session string // 与 PanelPassword 一起由 mu 保护
 
 	mihomoPath string
+	procRoot   string // tests may point /proc observations at a fixture
 	engine     *Engine
 	clash      *ClashClient
 	hub        *Hub
@@ -98,6 +99,11 @@ type App struct {
 	lastRestartAt   int64
 	lastDailyDate   string
 	restartCooldown time.Time
+
+	// 测试注入内核启动/可达性控制；生产使用 engineKernelRuntime。
+	kernelRuntimeOverride      kernelRuntime
+	kernelTargetOverride       *engineTicket
+	kernelInstallHooksOverride kernelInstallHooks
 }
 
 func main() {
@@ -122,6 +128,9 @@ func main() {
 	for _, d := range []string{"providers", "rules", "logs"} {
 		_ = os.MkdirAll(filepath.Join(app.dataDir, d), 0o755)
 	}
+	if err := recoverAtomicTransactions(app.dataDir); err != nil {
+		log.Fatalf("恢复原子文件事务失败: %v", err)
+	}
 
 	app.loadSettings()
 	app.loadQualityPort()
@@ -130,6 +139,20 @@ func main() {
 	app.loadQuality()
 	app.clash = NewClashClient(fmt.Sprintf("127.0.0.1:%d", app.settings.APIPort), app.settings.ClashSecret)
 	app.engine = NewEngine(app)
+	kernelRecoveryFailed := false
+	if lock, err := acquireKernelFileLock(app.kernelLockPath()); err != nil {
+		kernelRecoveryFailed = true
+		log.Printf("跳过启动时内核事务恢复：%v", err)
+	} else {
+		recovered, recoverErr := app.recoverPendingKernelTransactionsLocked(app.kernelRuntimeOps())
+		lock.release()
+		if recoverErr != nil {
+			kernelRecoveryFailed = true
+			log.Printf("内核未决事务恢复失败：%v", recoverErr)
+		} else if recovered {
+			log.Printf("已恢复未决内核事务并验证旧内核")
+		}
+	}
 	app.hub = NewHub(app)
 	app.samples = newSampler(app)
 	app.ensureRuleSet()
@@ -150,7 +173,7 @@ func main() {
 	// 自启：面板被 init.d 拉起时，若引擎此前处于启用状态则自动恢复
 	panicLogDir = app.dataDir
 	app.engine.startWatchdog()
-	if app.settings.AutoStart && engineWanted(app.dataDir) {
+	if !kernelRecoveryFailed && app.settings.AutoStart && engineWanted(app.dataDir) {
 		safeGo("auto-start-engine", func() {
 			if waitClosed(app.engine.stopWatch, 2*time.Second) {
 				return
@@ -362,18 +385,12 @@ func setEngineWanted(dir string, on bool) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return syncDirectory(dir)
 	}
-	f, err := os.CreateTemp(dir, ".enabled-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, writeErr := f.WriteString("1")
-	if err := errors.Join(writeErr, f.Chmod(0o644), f.Close()); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), p)
+	return writeFileAtomic(p, []byte("1"), 0o644)
 }
 
 // withAuth 面板密码鉴权；密码为空时全部放行（仅建议在内网使用）。

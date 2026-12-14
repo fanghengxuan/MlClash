@@ -45,6 +45,9 @@ type Sub struct {
 	// 节点过滤（对应 mihomo proxy-provider 的 filter / exclude-filter，正则）
 	IncludeFilter string `json:"includeFilter"`
 	ExcludeFilter string `json:"excludeFilter"`
+	// ProfileImportNotice is persisted with the subscription so the warning is
+	// still visible after reloading the panel.
+	ProfileImportNotice *ProfileImportNotice `json:"profileImportNotice,omitempty"`
 }
 
 const userAgent = "clash.meta/1.19.33"
@@ -216,7 +219,7 @@ func (a *App) commitSubsCandidateLocked(tmp string, subs []Sub, version uint64) 
 	if version != a.subsVersion {
 		return false, nil
 	}
-	if err := os.Rename(tmp, a.subsPath()); err != nil {
+	if err := publishAtomicStage(tmp, a.subsPath()); err != nil {
 		return false, err
 	}
 	a.subs = subs
@@ -255,13 +258,14 @@ func (a *App) fetchSubAs(s *Sub, op string) error {
 	if err := os.MkdirAll(filepath.Dir(a.providerPath(s.ID)), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(a.providerPath(s.ID), res.ProviderBytes, 0o600); err != nil {
+	if err := writeFileAtomic(a.providerPath(s.ID), res.ProviderBytes, 0o600); err != nil {
 		a.prog("fetch", s.Name, "error", "写入节点文件失败："+err.Error(), true, true)
 		return fmt.Errorf("写入节点文件失败: %v", err)
 	}
 	a.prog("fetch", s.Name, "write", "节点文件已写入", false, false)
 
 	s.Format = res.Format
+	s.ProfileImportNotice = res.ProfileImportNotice
 	s.NodeCount = res.NodeCount
 	s.Skipped = res.Skipped
 	s.UpdatedAt = time.Now().Unix()
@@ -352,6 +356,7 @@ func (a *App) refreshSubByID(id string) error {
 	}
 
 	cur.Format = snap.Format
+	cur.ProfileImportNotice = snap.ProfileImportNotice
 	cur.NodeCount = snap.NodeCount
 	cur.Skipped = snap.Skipped
 	cur.UpdatedAt = snap.UpdatedAt
@@ -673,7 +678,9 @@ func (a *App) saveSubRaw(id string, body []byte) {
 	if len(data) > 512<<10 {
 		data = data[:512<<10]
 	}
-	_ = os.WriteFile(filepath.Join(dir, id+".sub"), data, 0o600)
+	if err := writeFileAtomic(filepath.Join(dir, id+".sub"), data, 0o600); err != nil {
+		a.addLog("warning", "保存订阅原始内容失败："+err.Error())
+	}
 }
 
 // readSubRaw 读取原始内容。

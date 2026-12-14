@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,24 +20,39 @@ import (
 const maxKernelUpload = 96 << 20 // mihomo 未压缩 56MB，留余量
 
 type kernelInfo struct {
-	Path       string `json:"path"`
-	Version    string `json:"version"`
-	Size       int64  `json:"size"`
-	SHA256     string `json:"sha256"`
-	ModTime    int64  `json:"modTime"`
-	BackupVer  string `json:"backupVersion,omitempty"`
-	BackupTime int64  `json:"backupTime,omitempty"`
+	Path              string `json:"path"`
+	Version           string `json:"version"`
+	Size              int64  `json:"size"`
+	SHA256            string `json:"sha256"`
+	BuildInfoSHA256   string `json:"buildInfoSha256,omitempty"`
+	ModTime           int64  `json:"modTime"`
+	BackupVer         string `json:"backupVersion,omitempty"`
+	BackupTime        int64  `json:"backupTime,omitempty"`
+	TransactionStatus string `json:"transactionStatus,omitempty"`
+	TransactionError  string `json:"transactionError,omitempty"`
 }
 
 type kernelBackup struct {
-	Path    string `json:"path"`
-	Version string `json:"version"`
-	Time    int64  `json:"time"`
+	Path            string `json:"path"`
+	KernelSHA256    string `json:"kernelSha256"`
+	BuildInfoPath   string `json:"buildInfoPath,omitempty"`
+	BuildInfoSHA256 string `json:"buildInfoSha256,omitempty"`
+	RecordPath      string `json:"recordPath,omitempty"`
+	RecordSHA256    string `json:"recordSha256,omitempty"`
+	Version         string `json:"version"`
+	Time            int64  `json:"time"`
 }
 
 func (a *App) kernelDir() string { return filepath.Join(a.dataDir, "kernel") }
 func (a *App) backupMetaPath() string {
 	return filepath.Join(a.kernelDir(), "backup.json")
+}
+
+func (a *App) kernelMaintenanceTarget() *engineTicket {
+	if a.kernelTargetOverride != nil {
+		return a.kernelTargetOverride
+	}
+	return a.engine.maintenanceTarget()
 }
 
 // readKernelVersion 跑 `mihomo -v` 取第一行。
@@ -69,6 +85,11 @@ func sha256File(path string) string {
 		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func sha256Bytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // inspectELF 检查是否是 32 位 ARM Linux 可执行文件。
@@ -119,10 +140,32 @@ func (a *App) loadBackupMeta() *kernelBackup {
 	if !fileExists(kb.Path) {
 		return nil
 	}
+	if kb.BuildInfoPath != "" && !fileExists(kb.BuildInfoPath) {
+		return nil
+	}
+	if kb.RecordPath != "" && !fileExists(kb.RecordPath) {
+		return nil
+	}
+	if kb.KernelSHA256 == "" {
+		kb.KernelSHA256 = sha256File(kb.Path)
+	}
+	if kb.KernelSHA256 == "" {
+		return nil
+	}
+	if kb.BuildInfoPath != "" && kb.BuildInfoSHA256 == "" {
+		kb.BuildInfoSHA256 = sha256File(kb.BuildInfoPath)
+	}
+	if kb.RecordPath != "" && kb.RecordSHA256 == "" {
+		kb.RecordSHA256 = sha256File(kb.RecordPath)
+	}
 	return &kb
 }
 
 func (a *App) saveBackupMeta(kb *kernelBackup) {
+	if kb == nil {
+		_ = os.Remove(a.backupMetaPath())
+		return
+	}
 	_ = os.MkdirAll(a.kernelDir(), 0o755)
 	_ = writeJSONAtomic(a.backupMetaPath(), kb)
 }
@@ -149,6 +192,7 @@ func (a *App) currentKernelInfo() kernelInfo {
 			info.Version = v
 		}
 		info.SHA256 = sha256File(a.mihomoPath)
+		info.BuildInfoSHA256 = sha256File(a.kernelBuildInfoPath())
 		if key != "" {
 			a.kinfoMu.Lock()
 			a.kinfoKey = key
@@ -160,6 +204,10 @@ func (a *App) currentKernelInfo() kernelInfo {
 		info.BackupVer = kb.Version
 		info.BackupTime = kb.Time
 	}
+	if j := a.currentPendingKernelJournal(); j != nil {
+		info.TransactionStatus = j.Phase
+		info.TransactionError = j.Error
+	}
 	return info
 }
 
@@ -169,9 +217,23 @@ func (a *App) handleKernelInfo(w http.ResponseWriter, r *http.Request) {
 
 // handleKernelUpload 接收上传的内核（原始 ELF 或 .gz），校验后替换并重启。
 func (a *App) handleKernelUpload(w http.ResponseWriter, r *http.Request) {
-	target := a.engine.maintenanceTarget()
+	target := a.kernelMaintenanceTarget()
 	a.kernelMu.Lock()
 	defer a.kernelMu.Unlock()
+	lock, err := acquireKernelFileLock(a.kernelLockPath())
+	if err != nil {
+		if errors.Is(err, errKernelUpdateBusy) {
+			writeErr(w, 409, err.Error())
+		} else {
+			writeErr(w, 500, err.Error())
+		}
+		return
+	}
+	defer lock.release()
+	if _, err := a.recoverPendingKernelTransactionsLocked(a.kernelRuntimeOps()); err != nil {
+		writeErr(w, 503, "未决内核事务恢复失败："+err.Error())
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxKernelUpload+8<<20)
 	if err := r.ParseMultipartForm(maxKernelUpload); err != nil {
@@ -201,7 +263,7 @@ func (a *App) handleKernelUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, herr := a.installKernelBytes(payload, hdr.Filename, target)
+	res, herr := a.installKernelPayloadLocked(payload, nil, kernelExpectation{}, hdr.Filename, target, a.kernelInstallHooksOverride)
 	if herr != nil {
 		writeErr(w, herr.code, herr.msg)
 		return
@@ -209,24 +271,28 @@ func (a *App) handleKernelUpload(w http.ResponseWriter, r *http.Request) {
 	a.addLog("info", fmt.Sprintf("内核已更新：%s（上传文件 %s，%s）", res.Version, hdr.Filename,
 		map[bool]string{true: "已解压 gzip", false: "原始 ELF"}[wasGz]))
 	writeJSON(w, 200, map[string]any{
-		"ok":         res.OK,
-		"message":    res.Message,
-		"version":    res.Version,
-		"restarted":  res.Restarted,
-		"rolledBack": res.RolledBack,
-		"error":      res.Error,
-		"kernel":     a.currentKernelInfo(),
+		"ok":              res.OK,
+		"message":         res.Message,
+		"version":         res.Version,
+		"kernelSha256":    res.KernelSHA256,
+		"buildInfoSha256": res.BuildInfoSHA256,
+		"restarted":       res.Restarted,
+		"rolledBack":      res.RolledBack,
+		"error":           res.Error,
+		"kernel":          a.currentKernelInfo(),
 	})
 }
 
 // installResult 是一次内核安装的结果（上传与在线更新共用）。
 type installResult struct {
-	OK         bool
-	Message    string
-	Version    string
-	Restarted  bool
-	RolledBack bool
-	Error      string
+	OK              bool
+	Message         string
+	Version         string
+	KernelSHA256    string
+	BuildInfoSHA256 string
+	Restarted       bool
+	RolledBack      bool
+	Error           string
 }
 
 type installError struct {
@@ -234,58 +300,94 @@ type installError struct {
 	msg  string
 }
 
-// installKernelBytes 校验（ELF / -v / -t）并替换内核；失败不落盘，启动失败自动回滚。
-// 调用方需持有 a.kernelMu。
+// installKernelBytes 是手动上传路径：上传不带可信 buildinfo 时，成功提交会删除
+// 旧 buildinfo，避免留下与新内核不匹配的旧元数据。
 func (a *App) installKernelBytes(payload []byte, label string, target *engineTicket) (*installResult, *installError) {
-	if err := inspectELF(payload); err != nil {
-		return nil, &installError{400, err.Error()}
-	}
-	if err := os.MkdirAll(a.kernelDir(), 0o755); err != nil {
-		return nil, &installError{500, "创建内核目录失败：" + err.Error()}
-	}
-	tmp := filepath.Join(a.kernelDir(), fmt.Sprintf("upload-%d", time.Now().UnixNano()))
-	if err := os.WriteFile(tmp, payload, 0o755); err != nil {
-		return nil, &installError{500, "写入临时文件失败：" + err.Error()}
-	}
-	defer func() { _ = os.Remove(tmp) }()
+	return a.installKernelPayload(payload, nil, kernelExpectation{}, label, target, kernelInstallHooks{})
+}
 
-	ver, err := a.readKernelVersion(tmp)
+// installKernelBundle 只用于固定在线资产，要求 kernel 与 buildinfo 一起验证和提交。
+func (a *App) installKernelBundle(payload, buildInfo []byte, expect kernelExpectation, label string, target *engineTicket) (*installResult, *installError) {
+	return a.installKernelPayload(payload, buildInfo, expect, label, target, kernelInstallHooks{})
+}
+
+func (a *App) installKernelPayload(payload, buildInfo []byte, expect kernelExpectation, label string, target *engineTicket, hooks kernelInstallHooks) (*installResult, *installError) {
+	lock, err := acquireKernelFileLock(a.kernelLockPath())
 	if err != nil {
-		return nil, &installError{400, "这个文件跑不起来：" + err.Error()}
+		if errors.Is(err, errKernelUpdateBusy) {
+			return nil, &installError{409, err.Error()}
+		}
+		return nil, &installError{500, err.Error()}
 	}
-	if err := a.appReloadDryRun(tmp); err != nil {
-		return nil, &installError{400, "新内核不接受当前配置：" + err.Error()}
+	defer lock.release()
+	runtime := a.kernelRuntimeOps()
+	if _, err := a.recoverPendingKernelTransactionsLocked(runtime); err != nil {
+		return nil, &installError{503, "未决内核事务恢复失败：" + err.Error()}
 	}
+	return a.installKernelPayloadLocked(payload, buildInfo, expect, label, target, hooks)
+}
 
-	if kb := a.backupCurrentKernel(); kb != nil {
-		a.addLog("info", fmt.Sprintf("已备份旧内核：%s", kb.Version))
+func (a *App) installKernelPayloadLocked(payload, buildInfo []byte, expect kernelExpectation, label string, target *engineTicket, hooks kernelInstallHooks) (*installResult, *installError) {
+	runtime := a.kernelRuntimeOps()
+	tx, ierr := a.commitKernelBundle(payload, buildInfo, expect, target != nil, hooks)
+	if ierr != nil {
+		return nil, ierr
 	}
-	if err := replaceFile(tmp, a.mihomoPath); err != nil {
-		return nil, &installError{500, "替换内核失败：" + err.Error()}
+	if tx.Backup != nil {
+		a.addLog("info", fmt.Sprintf("已备份旧内核：%s", tx.Backup.Version))
 	}
-	_ = os.Chmod(a.mihomoPath, 0o755)
-	_ = removeIfExists(filepath.Join(a.dataDir, ".config.stamp"))
-
-	res := &installResult{OK: true, Version: ver}
-	result, recoveryTicket, err := a.engine.restartForMaintenance(target)
-	switch result {
-	case actionFailed:
-		a.addLog("error", "新内核启动失败，自动回滚："+err.Error())
-		if kb := a.loadBackupMeta(); kb != nil {
-			if err := replaceFile(kb.Path, a.mihomoPath); err == nil {
-				_, _ = a.engine.recoverForMaintenance(recoveryTicket)
-			}
+	res := &installResult{
+		OK: true, Version: tx.State.Version, KernelSHA256: tx.State.KernelSHA256,
+		BuildInfoSHA256: tx.State.BuildInfoSHA256,
+	}
+	candidateErr := error(nil)
+	action := actionSkipped
+	if target != nil {
+		var observedVersion string
+		action, _, observedVersion, candidateErr = runtime.RestartAndVerify(target)
+		candidateErr = verifyCandidateStart(action, observedVersion, candidateErr, tx.State.Version)
+	}
+	if candidateErr != nil {
+		a.addLog("error", "新内核启动失败，自动回滚："+candidateErr.Error())
+		rollbackErr := a.rollbackAndRestartKernelJournal(tx.Journal, runtime)
+		if tx.Backup != nil {
+			res.KernelSHA256 = tx.Backup.KernelSHA256
+			res.BuildInfoSHA256 = tx.Backup.BuildInfoSHA256
+		} else {
+			res.KernelSHA256 = ""
+			res.BuildInfoSHA256 = ""
 		}
 		res.OK = false
 		res.RolledBack = true
-		res.Error = "新内核已通过校验，但启动失败，已回滚旧版本：" + err.Error()
-		res.Message = "启动失败，已回滚"
-	case actionCompleted:
+		if rollbackErr != nil {
+			res.Error = "候选启动失败，回滚后旧内核仍不可用（failed）：" + rollbackErr.Error()
+			res.Message = "更新失败，旧内核恢复也失败"
+			res.OK = false
+		} else {
+			res.Error = "新内核已通过校验，但启动失败，已恢复并重新启动旧 kernel+buildinfo：" + candidateErr.Error()
+			res.Message = "启动失败，已回滚并恢复旧内核"
+		}
+		return res, nil
+	}
+	if target != nil && action == actionCompleted {
+		if err := a.completeKernelJournal(tx.Journal); err != nil {
+			a.addLog("error", "完成内核目标 journal 失败："+err.Error())
+			res.Error = err.Error()
+			res.OK = false
+			res.Message = "新内核已启动，但事务落盘失败"
+			return res, nil
+		}
+		a.pruneKernelBackups()
 		res.Restarted = true
 		res.Message = "内核已更新并重启"
-	default:
-		res.Message = "内核已更新"
+		_ = label
+		return res, nil
 	}
+	if err := a.completeKernelJournal(tx.Journal); err != nil {
+		return nil, &installError{500, "完成内核事务失败：" + err.Error()}
+	}
+	a.pruneKernelBackups()
+	res.Message = "内核已更新"
 	_ = label
 	return res, nil
 }
@@ -312,68 +414,151 @@ func (a *App) appReloadDryRun(kernel string) error {
 	return nil
 }
 
-// backupCurrentKernel 把当前内核复制到数据目录并记下元信息。
-func (a *App) backupCurrentKernel() *kernelBackup {
+// backupCurrentKernel 把当前 kernel/buildinfo 成对复制到数据目录并记下元信息。
+func (a *App) backupCurrentKernel() (*kernelBackup, error) {
 	if !fileExists(a.mihomoPath) {
-		return nil
+		return nil, nil
 	}
-	_ = os.MkdirAll(a.kernelDir(), 0o755)
-	dst := filepath.Join(a.kernelDir(), fmt.Sprintf("mihomo.backup-%d", time.Now().Unix()))
+	if err := os.MkdirAll(a.kernelDir(), 0o755); err != nil {
+		return nil, err
+	}
+	stamp := time.Now().UnixNano()
+	dst := filepath.Join(a.kernelDir(), fmt.Sprintf("mihomo.backup-%d", stamp))
 	if err := copyFile(a.mihomoPath, dst); err != nil {
-		a.addLog("warning", "备份旧内核失败："+err.Error())
-		return nil
+		return nil, err
 	}
 	_ = os.Chmod(dst, 0o755)
 	ver, _ := a.readKernelVersion(a.mihomoPath)
-	kb := &kernelBackup{Path: dst, Version: ver, Time: time.Now().Unix()}
+	kernelSHA := sha256File(dst)
+	if kernelSHA == "" || kernelSHA != sha256File(a.mihomoPath) {
+		_ = os.Remove(dst)
+		return nil, fmt.Errorf("旧 kernel 备份摘要复验失败")
+	}
+	kb := &kernelBackup{Path: dst, KernelSHA256: kernelSHA, Version: ver, Time: time.Now().Unix()}
+	if fileExists(a.kernelBuildInfoPath()) {
+		infoDst := fmt.Sprintf("%s.buildinfo", dst)
+		if err := copyFile(a.kernelBuildInfoPath(), infoDst); err != nil {
+			_ = os.Remove(dst)
+			return nil, err
+		}
+		infoSHA := sha256File(infoDst)
+		if infoSHA == "" || infoSHA != sha256File(a.kernelBuildInfoPath()) {
+			_ = os.Remove(dst)
+			_ = os.Remove(infoDst)
+			return nil, fmt.Errorf("旧 buildinfo 备份摘要复验失败")
+		}
+		kb.BuildInfoPath = infoDst
+		kb.BuildInfoSHA256 = infoSHA
+	}
+	if fileExists(a.kernelRecordPath()) {
+		recordDst := fmt.Sprintf("%s.sha256", dst)
+		if err := copyFile(a.kernelRecordPath(), recordDst); err != nil {
+			_ = os.Remove(dst)
+			if kb.BuildInfoPath != "" {
+				_ = os.Remove(kb.BuildInfoPath)
+			}
+			return nil, err
+		}
+		recordSHA := sha256File(recordDst)
+		if recordSHA == "" || recordSHA != sha256File(a.kernelRecordPath()) {
+			_ = os.Remove(dst)
+			if kb.BuildInfoPath != "" {
+				_ = os.Remove(kb.BuildInfoPath)
+			}
+			_ = os.Remove(recordDst)
+			return nil, fmt.Errorf("旧 SHA 记录备份摘要复验失败")
+		}
+		kb.RecordPath = recordDst
+		kb.RecordSHA256 = recordSHA
+	}
 	a.saveBackupMeta(kb)
-	// 这台机器的 jffs 分区很小，内核备份只留 1 份（约 8MB）
+	return kb, nil
+}
+
+// pruneKernelBackups 只在事务成功后清理，失败回滚期间保留旧 meta 指向的备份。
+func (a *App) pruneKernelBackups() {
+	kb := a.loadBackupMeta()
+	if kb == nil {
+		return
+	}
 	if entries, err := os.ReadDir(a.kernelDir()); err == nil {
-		var backups []string
 		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), "mihomo.backup-") {
-				backups = append(backups, filepath.Join(a.kernelDir(), e.Name()))
+			if !strings.HasPrefix(e.Name(), "mihomo.backup-") {
+				continue
+			}
+			path := filepath.Join(a.kernelDir(), e.Name())
+			if path != kb.Path && path != kb.BuildInfoPath && path != kb.RecordPath {
+				_ = os.Remove(path)
 			}
 		}
-		for len(backups) > 1 {
-			_ = os.Remove(backups[0])
-			backups = backups[1:]
-		}
 	}
-	return kb
 }
 
 func (a *App) handleKernelRollback(w http.ResponseWriter, r *http.Request) {
-	target := a.engine.maintenanceTarget()
+	target := a.kernelMaintenanceTarget()
 	a.kernelMu.Lock()
 	defer a.kernelMu.Unlock()
+	lock, err := acquireKernelFileLock(a.kernelLockPath())
+	if err != nil {
+		if errors.Is(err, errKernelUpdateBusy) {
+			writeErr(w, 409, err.Error())
+		} else {
+			writeErr(w, 500, err.Error())
+		}
+		return
+	}
+	defer lock.release()
+	runtime := a.kernelRuntimeOps()
+	if _, err := a.recoverPendingKernelTransactionsLocked(runtime); err != nil {
+		writeErr(w, 503, "未决内核事务恢复失败："+err.Error())
+		return
+	}
 
 	kb := a.loadBackupMeta()
 	if kb == nil {
 		writeErr(w, 400, "没有可回滚的备份")
 		return
 	}
-	// 先把当前版本也备份一份，便于来回切换
-	current := a.mihomoPath
-	tmpNext := filepath.Join(a.kernelDir(), fmt.Sprintf("rollback-%d", time.Now().UnixNano()))
-	if err := copyFile(current, tmpNext); err == nil {
-		_ = os.Chmod(tmpNext, 0o755)
-		curVer, _ := a.readKernelVersion(current)
-		a.saveBackupMeta(&kernelBackup{Path: tmpNext, Version: curVer, Time: time.Now().Unix()})
-	}
-
-	if err := replaceFile(kb.Path, a.mihomoPath); err != nil {
-		writeErr(w, 500, "回滚失败："+err.Error())
+	kernel, err := os.ReadFile(kb.Path)
+	if err != nil || sha256Bytes(kernel) != kb.KernelSHA256 {
+		writeErr(w, 500, "旧 kernel 备份损坏或摘要不符")
 		return
 	}
-	_ = os.Chmod(a.mihomoPath, 0o755)
-	_ = removeIfExists(filepath.Join(a.dataDir, ".config.stamp"))
-
-	result, _, err := a.engine.restartForMaintenance(target)
-	if err != nil {
-		writeErr(w, 500, "回滚后内核启动失败："+err.Error())
+	var info []byte
+	if kb.BuildInfoPath != "" {
+		info, err = os.ReadFile(kb.BuildInfoPath)
+		if err != nil || sha256Bytes(info) != kb.BuildInfoSHA256 {
+			writeErr(w, 500, "旧 buildinfo 备份损坏或摘要不符")
+			return
+		}
+	}
+	tx, ierr := a.commitKernelBundle(kernel, info, kernelExpectation{}, target != nil, a.kernelInstallHooksOverride)
+	if ierr != nil {
+		writeErr(w, ierr.code, ierr.msg)
 		return
 	}
+
+	result := actionSkipped
+	restartErr := error(nil)
+	if target != nil {
+		var observedVersion string
+		result, _, observedVersion, restartErr = runtime.RestartAndVerify(target)
+		restartErr = verifyCandidateStart(result, observedVersion, restartErr, tx.State.Version)
+	}
+	if restartErr != nil {
+		restoreErr := a.rollbackAndRestartKernelJournal(tx.Journal, runtime)
+		if restoreErr != nil {
+			writeErr(w, 500, "回滚后内核启动失败："+restartErr.Error()+"；恢复原组合也失败："+restoreErr.Error())
+		} else {
+			writeErr(w, 500, "回滚后内核启动失败，已恢复并重新启动原组合："+restartErr.Error())
+		}
+		return
+	}
+	if err := a.completeKernelJournal(tx.Journal); err != nil {
+		writeErr(w, 500, "回滚已启动但完成事务失败："+err.Error())
+		return
+	}
+	a.pruneKernelBackups()
 	a.addLog("info", "内核已回滚："+kb.Version)
 	writeJSON(w, 200, map[string]any{
 		"ok":        true,

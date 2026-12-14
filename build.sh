@@ -2,8 +2,8 @@
 # MlClash 构建脚本：交叉编译面板 + 拉取内核/规则 + 打包成软件中心可安装的 tar.gz
 #
 # 用法：
-#   ./build.sh                        # 完整打包（armv7，自动下载 fork 的 slim 内核）
-#   ./build.sh --kernel /path/to/mihomo   # 用自己提供的内核（例如 UPX 精简版）
+#   ./build.sh                        # 完整打包（固定官方 v1.19.35 ARMv7 内核）
+#   ./build.sh --kernel /path/to/mihomo   # 仅接受与固定清单完全一致的制品
 #   ./build.sh --no-download          # 只用本地缓存的内核与规则
 #   ./build.sh --dev                  # 额外编译一个本机（darwin/arm64）可跑的 panel，便于本地调试
 #   PANEL_UPX=1 ./build.sh            # 面板二进制用 UPX 压缩（jffs 紧张时用，解压后内存约 7MB）
@@ -12,24 +12,26 @@
 # 面板用 Go 1.23 构建（go.mod 就是 1.23）：新版工具链会把二进制做大约 1.4MB，
 # 而软件中心要求 jffs 留 2MB 余量，容易导致「空间不足」装不上。
 #
-# 依赖：go（1.21+）、curl、tar、gzip
+# 依赖：Go 1.23+（面板）、curl、tar、gzip；内核由固定工具链脚本构建
 
 set -eu
 
-VERSION=$(cat "$(dirname "$0")/plugin/version" 2>/dev/null || echo 1.0.0)
-MIHOMO_VERSION="${MIHOMO_VERSION:-v1.19.33}"
+ROOT=$(cd "$(dirname "$0")" && pwd)
+. "$ROOT/plugin/scripts/runtime_paths.sh"
+. "$ROOT/plugin/scripts/kernel_manifest.sh"
+
+VERSION=$(cat "$ROOT/plugin/version" 2>/dev/null || echo 1.0.0)
 KERNEL_SRC="${MIHOMO_BIN:-}"      # 外部内核路径（--kernel 或 MIHOMO_BIN 环境变量）
 KERNEL_BIN=""                     # 最终打进包里的内核
+EXTERNAL_KERNEL_INFO="${MIHOMO_BUILDINFO:-}"
 CHNROUTE_URLS="https://cdn.jsdelivr.net/gh/hq450/fancyss@3.0/rules_ng/chnroute.txt
 https://raw.githubusercontent.com/hq450/fancyss/3.0/rules_ng/chnroute.txt
 https://gitee.com/raw/hq450/fancyss/3.0/rules_ng/chnroute.txt"
-# 内核默认取本仓库 fork 的 slim 构建（体积小、适配低内存路由器）
-# 也可用 --kernel 指定本地文件，或用 MIHOMO_URL 覆盖
-KERNEL_REPO="${KERNEL_REPO:-fanghengxuan/mihomo}"
-MIHOMO_URL="${MIHOMO_URL:-https://github.com/${KERNEL_REPO}/releases/download/slim-${MIHOMO_VERSION}/mihomo-linux-armv7-slim-${MIHOMO_VERSION}}"
-
-ROOT=$(cd "$(dirname "$0")" && pwd)
 CACHE="$ROOT/.cache"
+KERNEL_CACHE="$CACHE/kernel"
+KERNEL_BIN="$KERNEL_CACHE/$MLCLASH_KERNEL_FILENAME"
+KERNEL_INFO="$KERNEL_CACHE/$MLCLASH_KERNEL_BUILDINFO_FILENAME"
+KERNEL_BUILDER="$ROOT/tools/build-kernel-official.sh"
 DIST="$ROOT/dist"
 STAGE="$DIST/stage"
 PKG="MlClash_${VERSION}_armv7_koolshare"
@@ -43,22 +45,20 @@ need "$GO"; need curl; need tar; need gzip
 
 mkdir -p "$CACHE" "$DIST"
 
-fetch_mihomo() {
-	out="$CACHE/mihomo-linux-armv7-${MIHOMO_VERSION}-slim"
-	if [ -s "$out" ]; then
-		echo ">>> 使用缓存内核：$out"
-		return 0
-	fi
-	echo ">>> 下载 mihomo ${MIHOMO_VERSION} slim 构建（${KERNEL_REPO}）"
-	curl -fL --retry 3 -o "$out.part" "$MIHOMO_URL"
-	# 兼容 .gz 资产与原始 ELF 资产
-	if gzip -t "$out.part" 2>/dev/null; then
-		mv "$out.part" "$out.gz"
-		gunzip -f "$out.gz"
+ensure_kernel() {
+	if [ -n "$KERNEL_SRC" ]; then
+		[ -f "$KERNEL_SRC" ] || { echo "找不到指定的内核：$KERNEL_SRC"; exit 1; }
+		[ -n "$EXTERNAL_KERNEL_INFO" ] || EXTERNAL_KERNEL_INFO="$KERNEL_SRC.buildinfo"
+		KERNEL_BIN=$KERNEL_SRC
+		KERNEL_INFO=$EXTERNAL_KERNEL_INFO
 	else
-		mv "$out.part" "$out"
+		"$KERNEL_BUILDER" "$@"
 	fi
-	chmod +x "$out"
+	mlclash_verify_kernel_bundle "$KERNEL_BIN" "$KERNEL_INFO"
+	actual_size=$(wc -c <"$KERNEL_BIN" | tr -d ' ')
+	[ "$actual_size" = "$MLCLASH_KERNEL_UPX_SIZE" ] ||
+		{ echo "内核大小不符：$actual_size != $MLCLASH_KERNEL_UPX_SIZE"; exit 1; }
+	echo ">>> 固定内核校验通过：$KERNEL_BIN"
 }
 
 fetch_rules() {
@@ -121,13 +121,17 @@ stage_package() {
 		rm -f "$STAGE/mlclash/bin/mihomo"
 	else
 		cp -f "$KERNEL_BIN" "$STAGE/mlclash/bin/mihomo"
+		cp -f "$KERNEL_INFO" "$STAGE/mlclash/bin/mihomo.buildinfo"
 	fi
 	cp -f "$CACHE/mlclash-panel-linux-armv7" "$STAGE/mlclash/bin/mlclash-panel"
 	cp -f "$CACHE/chnroute.txt" "$STAGE/mlclash/rules/chnroute.txt"
 	chmod 755 "$STAGE/mlclash/install.sh" "$STAGE/mlclash/uninstall.sh" "$STAGE/mlclash/scripts/"*.sh
 	chmod 644 "$STAGE/mlclash/version" "$STAGE/mlclash/.valid" "$STAGE/mlclash/arch" "$STAGE/mlclash/webs/Module_mlclash.asp" "$STAGE/mlclash/res/icon-mlclash.png"
 	chmod 755 "$STAGE/mlclash/bin/mlclash-panel"
-	if [ -f "$STAGE/mlclash/bin/mihomo" ]; then chmod 755 "$STAGE/mlclash/bin/mihomo"; fi
+	if [ -f "$STAGE/mlclash/bin/mihomo" ]; then
+		chmod 755 "$STAGE/mlclash/bin/mihomo"
+		mlclash_verify_kernel_bundle "$STAGE/mlclash/bin/mihomo" "$STAGE/mlclash/bin/mihomo.buildinfo"
+	fi
 }
 
 pack() {
@@ -170,25 +174,25 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
-if [ -n "$KERNEL_SRC" ]; then
-	[ -f "$KERNEL_SRC" ] || { echo "找不到指定的内核：$KERNEL_SRC"; exit 1; }
-	KERNEL_BIN="$KERNEL_SRC"
-	echo ">>> 使用外部内核：${KERNEL_BIN}（$(wc -c < "$KERNEL_BIN") 字节）"
-	if command -v file >/dev/null 2>&1; then
-		file "$KERNEL_BIN"
+if [ "${NOKERNEL:-0}" != "1" ]; then
+	if [ -n "$KERNEL_SRC" ]; then
+		echo ">>> 校验外部内核：${KERNEL_BIN}（$(wc -c < "$KERNEL_BIN") 字节）"
+		if command -v file >/dev/null 2>&1; then
+			file "$KERNEL_BIN"
+		fi
+	else
+		case "$MODE" in
+			full)
+				ensure_kernel
+				fetch_rules
+				;;
+			offline)
+				ensure_kernel --no-build
+				[ -s "$CACHE/chnroute.txt" ] || { echo "缓存里没有规则"; exit 1; }
+				;;
+		esac
 	fi
-else
-	case "$MODE" in
-		full)
-			fetch_mihomo
-			fetch_rules
-			;;
-		offline)
-			[ -s "$CACHE/mihomo-linux-armv7-${MIHOMO_VERSION}-slim" ] || { echo "缓存里没有内核"; exit 1; }
-			[ -s "$CACHE/chnroute.txt" ] || { echo "缓存里没有规则"; exit 1; }
-			;;
-	esac
-	KERNEL_BIN="$CACHE/mihomo-linux-armv7-${MIHOMO_VERSION}-slim"
+	ensure_kernel --no-build
 fi
 [ -s "$CACHE/chnroute.txt" ] || { [ -s "$CACHE/chnroute.txt" ] || fetch_rules; }
 

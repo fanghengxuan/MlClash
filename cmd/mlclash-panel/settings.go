@@ -170,7 +170,7 @@ func (a *App) commitSettingsCandidate(tmp string, s Settings, version uint64, ti
 	if version != a.settingsVersion {
 		return false, nil
 	}
-	if err := os.Rename(tmp, a.settingsPath()); err != nil {
+	if err := publishAtomicStage(tmp, a.settingsPath()); err != nil {
 		return false, err
 	}
 	prev := a.settings

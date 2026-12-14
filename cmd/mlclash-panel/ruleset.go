@@ -218,13 +218,9 @@ func (a *App) updateRuleSetWith(candidates []string) (*RuleSetMeta, error) {
 		if err := os.MkdirAll(filepath.Dir(a.ruleSetPath()), 0o755); err != nil {
 			return nil, fmt.Errorf("创建目录失败: %v", err)
 		}
-		tmp := a.ruleSetPath() + ".tmp"
 		content := strings.Join(list, "\n") + "\n"
-		if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		if err := writeFileAtomic(a.ruleSetPath(), []byte(content), 0o644); err != nil {
 			return nil, fmt.Errorf("写入规则失败: %v", err)
-		}
-		if err := os.Rename(tmp, a.ruleSetPath()); err != nil {
-			return nil, fmt.Errorf("替换规则失败: %v", err)
 		}
 
 		meta := RuleSetMeta{
@@ -234,7 +230,9 @@ func (a *App) updateRuleSetWith(candidates []string) (*RuleSetMeta, error) {
 			Bytes:     int64(len(content)),
 		}
 		if b, err := json.Marshal(meta); err == nil {
-			_ = os.WriteFile(a.ruleMetaPath(), b, 0o644)
+			if err := writeFileAtomic(a.ruleMetaPath(), b, 0o644); err != nil {
+				a.addLog("warning", "国内 IP 规则已原子替换，但保存更新时间失败："+err.Error())
+			}
 		}
 		a.addLog("info", fmt.Sprintf("国内 IP 规则已更新：%d 条（来源 %s）", meta.Count, src))
 		a.prog("rules", "规则集", "done", fmt.Sprintf("规则已更新：%d 条", meta.Count), true, false)
@@ -270,37 +268,43 @@ func (a *App) ruleScheduler() {
 	defer t.Stop()
 	for range t.C {
 		ticket := a.applyTicket()
-		changed := false
+		var changed []ruleResource
 		if a.ruleUpdateDue() {
 			if _, err := a.UpdateRuleSet(""); err != nil {
 				a.addLog("warn", "自动更新国内 IP 规则失败："+err.Error())
-			} else {
-				changed = true
 			}
 		}
 		if a.geoSiteDue() {
 			if err := a.EnsureGeoSite(true); err != nil {
 				a.addLog("warn", "自动更新国内域名规则失败："+err.Error())
 			} else {
-				changed = true
+				changed = append(changed, ruleGeoSite)
 			}
 		}
 		if a.geoIPDue() {
 			if err := a.EnsureGeoIP(true); err != nil {
 				a.addLog("warn", "自动更新 GEOIP 数据库失败："+err.Error())
 			} else {
-				changed = true
+				changed = append(changed, ruleGeoIP)
 			}
 		}
 		if a.antiAdDue() {
 			if err := a.EnsureAntiAd(true); err != nil {
 				a.addLog("warn", "自动更新增强广告规则失败："+err.Error())
 			} else {
-				changed = true
+				changed = append(changed, ruleAntiAd)
 			}
 		}
-		if changed {
-			_ = a.appReload(ticket)
+		if len(changed) > 0 {
+			if err := a.appReload(ticket); err != nil {
+				a.addLog("warning", "规则文件已下载并通过校验，但自动热重载失败："+err.Error())
+			}
+			for _, kind := range changed {
+				label := map[ruleResource]string{
+					ruleGeoSite: "域名规则", ruleGeoIP: "GEOIP 数据库", ruleAntiAd: "增强广告规则",
+				}[kind]
+				a.logRuleResourceRuntime(kind, label)
+			}
 		}
 	}
 }

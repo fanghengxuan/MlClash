@@ -17,6 +17,11 @@ SCRIPTS=$JFFS/scripts
 RT=${MLCLASH_RUNTIME_DIR:-/tmp/mlclash}
 OLD_RT=${MLCLASH_OLD_RUNTIME_DIR:-/tmp/mihomo}
 PLVER=$(cat "$DIR/version" 2>/dev/null || echo unknown)
+[ -r "$DIR/scripts/runtime_paths.sh" ] || {
+	echo "安装包缺少 scripts/runtime_paths.sh，拒绝继续" >&2
+	exit 1
+}
+. "$DIR/scripts/runtime_paths.sh"
 
 mm_log() { echo "【$(date '+%Y-%m-%d %H:%M:%S')】: $*"; }
 
@@ -26,6 +31,38 @@ fail() {
 		rollback
 	fi
 	exit 1
+}
+
+# Merlin 安装器内嵌信任根，不读取包内可写的 kernel_manifest.sh。
+MLCLASH_TRUSTED_KERNEL_VERSION=v1.19.35
+MLCLASH_TRUSTED_KERNEL_COMMIT=af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
+MLCLASH_TRUSTED_KERNEL_GO_VERSION=1.26.12
+MLCLASH_TRUSTED_KERNEL_TAGS=with_low_memory,no_fake_tcp,no_tailscale,no_easytier,no_zerotier
+MLCLASH_TRUSTED_KERNEL_SHA256=b842f4ec34bec1532971bcf48b7e24d8c4813b180cb0fd9095a472dd86b82861
+MLCLASH_TRUSTED_KERNEL_SIZE=7919244
+MLCLASH_TRUSTED_BUILDINFO_SHA256=bed7e625961c53e8698744ecd6a661f5edb8c11664776515c46684f13e4780e1
+
+ml_merlin_sha256() {
+	mlclash_sha256_file "$1"
+}
+
+ml_merlin_verify_kernel() {
+	_kernel=$1
+	_info=$2
+	[ -f "$_kernel" ] && [ -f "$_info" ] || return 1
+	[ "$(wc -c <"$_kernel" | tr -d ' ')" = "$MLCLASH_TRUSTED_KERNEL_SIZE" ] || return 1
+	_kernel_hash=$(ml_merlin_sha256 "$_kernel") || return 1
+	_info_hash=$(ml_merlin_sha256 "$_info") || return 1
+	[ "$_kernel_hash" = "$MLCLASH_TRUSTED_KERNEL_SHA256" ] || return 1
+	[ "$_info_hash" = "$MLCLASH_TRUSTED_BUILDINFO_SHA256" ] || return 1
+	grep -Fq "go_version=go${MLCLASH_TRUSTED_KERNEL_GO_VERSION}" "$_info" || return 1
+	grep -Fq "	build	-tags=${MLCLASH_TRUSTED_KERNEL_TAGS}" "$_info" || return 1
+	grep -Fq "	build	CGO_ENABLED=0" "$_info" || return 1
+	grep -Fq "	build	GOOS=linux" "$_info" || return 1
+	grep -Fq "	build	GOARCH=arm" "$_info" || return 1
+	grep -Fq "	build	GOARM=7" "$_info" || return 1
+	grep -Fq "	build	vcs.revision=${MLCLASH_TRUSTED_KERNEL_COMMIT}" "$_info" || return 1
+	grep -Fq "	build	vcs.modified=false" "$_info" || return 1
 }
 
 mm_log "================================================"
@@ -40,6 +77,12 @@ ARCH=$(uname -m)
 PKG_ARCH=$(cat "$DIR/arch" 2>/dev/null)
 [ -n "$PKG_ARCH" ] || PKG_ARCH=armv7l
 [ "$ARCH" = "$PKG_ARCH" ] || fail "本安装包是 ${PKG_ARCH} 架构，当前设备是 ${ARCH}。请换对应架构的安装包。"
+
+if [ -f "$DIR/bin/mihomo" ]; then
+	ml_merlin_verify_kernel "$DIR/bin/mihomo" "$DIR/bin/mihomo.buildinfo" ||
+		fail "内核供应链校验失败：摘要、目标架构或 buildinfo 与固定清单不符"
+	mm_log "内核固定摘要与 buildinfo 校验通过：${MLCLASH_TRUSTED_KERNEL_VERSION} (${MLCLASH_TRUSTED_KERNEL_COMMIT})"
+fi
 
 SCRIPTS_ON=$(nvram get jffs2_scripts 2>/dev/null || echo "")
 if [ "$SCRIPTS_ON" != "1" ]; then
@@ -97,11 +140,19 @@ rollback() {
 	if [ "$MIGRATED" = "1" ] && [ -d "$DATA" ] && [ ! -e "$OLD_BASE/data" ]; then
 		mv "$DATA" "$OLD_BASE/data" 2>/dev/null && mm_log "数据已移回 $OLD_BASE/data"
 	fi
-	for f in mihomo mihomo-panel; do
-		[ -e "$BIN_BACKUP/old/$f" ] && { mkdir -p "$OLD_BASE/bin"; mv -f "$BIN_BACKUP/old/$f" "$OLD_BASE/bin/$f"; }
+	for f in mihomo mihomo.buildinfo mihomo.sha256; do
+		if [ -e "$BIN_BACKUP/old/$f" ]; then
+			mkdir -p "$OLD_BASE/bin"
+			mv -f "$BIN_BACKUP/old/$f" "$OLD_BASE/bin/$f"
+		elif [ -e "$BIN_BACKUP/current/$f" ]; then
+			mv -f "$BIN_BACKUP/current/$f" "$BIN/$f"
+		else
+			rm -f "$BIN/$f" 2>/dev/null
+		fi
 	done
-	for f in mihomo mlclash-panel; do
+	for f in mlclash-panel mihomo-panel; do
 		[ -e "$BIN_BACKUP/current/$f" ] && mv -f "$BIN_BACKUP/current/$f" "$BIN/$f"
+		[ -e "$BIN_BACKUP/old/$f" ] && { mkdir -p "$OLD_BASE/bin"; mv -f "$BIN_BACKUP/old/$f" "$OLD_BASE/bin/$f"; }
 	done
 	if [ -x "$OLD_BASE/ctl.sh" ]; then
 		"$OLD_BASE/ctl.sh" start >/dev/null 2>&1 && mm_log "旧版本已恢复启动"
@@ -138,15 +189,19 @@ done
 rmdir "$OLD_RT" 2>/dev/null
 
 # 先更新控制脚本，再用它把 logs/kernel 软链指向新运行目录
+mkdir -p "$BASE/scripts"
+cp -f "$DIR/scripts/runtime_paths.sh" "$BASE/scripts/runtime_paths.sh" ||
+	fail "复制固件运行时工具库失败"
+chmod 644 "$BASE/scripts/runtime_paths.sh"
 cp -f "$DIR/scripts/ctl.sh" "$BASE/ctl.sh" || fail "复制控制脚本失败"
 chmod 755 "$BASE/ctl.sh"
 "$BASE/ctl.sh" prepare >/dev/null 2>&1
 
 # 把旧二进制挪到 /tmp 暂存：jffs2 碎片化时，峰值只保留一份新文件
-for f in mihomo mihomo-panel; do
+for f in mihomo mihomo.buildinfo mihomo.sha256 mihomo-panel; do
 	[ -e "$OLD_BASE/bin/$f" ] && mv -f "$OLD_BASE/bin/$f" "$BIN_BACKUP/old/$f" 2>/dev/null
 done
-for f in mihomo mlclash-panel; do
+for f in mihomo mihomo.buildinfo mihomo.sha256 mlclash-panel; do
 	[ -e "$BIN/$f" ] && mv -f "$BIN/$f" "$BIN_BACKUP/current/$f" 2>/dev/null
 done
 
@@ -173,7 +228,29 @@ install_file() {
 mm_log "安装面板与内核"
 install_file "$DIR/bin/mlclash-panel" "$BIN/mlclash-panel"
 if [ -f "$DIR/bin/mihomo" ]; then
-	install_file "$DIR/bin/mihomo" "$BIN/mihomo"
+	stage_kernel="$BIN/.mihomo.kernel.stage.$$"
+	stage_info="$BIN/.mihomo.buildinfo.stage.$$"
+	rm -f "$stage_kernel" "$stage_info" 2>/dev/null
+	cp -f "$DIR/bin/mihomo" "$stage_kernel" || fail "复制 kernel stage 失败"
+	cp -f "$DIR/bin/mihomo.buildinfo" "$stage_info" || fail "复制 buildinfo stage 失败"
+	chmod 755 "$stage_kernel" 2>/dev/null
+	chmod 644 "$stage_info" 2>/dev/null
+	ml_merlin_verify_kernel "$stage_kernel" "$stage_info" ||
+		fail "目的目录 stage 的 kernel/buildinfo 复验失败"
+	actual_kernel_sha=$(ml_merlin_sha256 "$stage_kernel") || fail "计算 kernel SHA 失败"
+	actual_info_sha=$(ml_merlin_sha256 "$stage_info") || fail "计算 buildinfo SHA 失败"
+	mv -f "$stage_kernel" "$BIN/mihomo" || fail "提交 kernel stage 失败"
+	if ! mv -f "$stage_info" "$BIN/mihomo.buildinfo"; then
+		rm -f "$stage_kernel" "$stage_info" 2>/dev/null
+		fail "提交 buildinfo stage 失败，回滚旧 kernel+buildinfo"
+	fi
+	ml_merlin_verify_kernel "$BIN/mihomo" "$BIN/mihomo.buildinfo" ||
+		fail "安装后的 kernel/buildinfo 最终复验失败"
+	record_tmp="$BIN/.mihomo.sha256.stage.$$"
+	printf 'kernel=%s\nbuildinfo=%s\n' "$actual_kernel_sha" "$actual_info_sha" >"$record_tmp" ||
+		fail "写实际 SHA 记录失败"
+	mv -f "$record_tmp" "$BIN/mihomo.sha256" || fail "提交实际 SHA 记录失败"
+	chmod 644 "$BIN/mihomo.sha256" 2>/dev/null
 else
 	mm_log "本包不含内核，稍后可在面板「设置 → 内核 → 检查更新」下载，或手动上传"
 fi

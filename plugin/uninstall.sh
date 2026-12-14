@@ -9,14 +9,13 @@
 module=mlclash
 DATA_DIR="/koolshare/mlclash"
 OLD_DATA_DIR="/koolshare/mihomo"
+[ -r /koolshare/scripts/runtime_paths.sh ] || {
+	echo "缺少固件运行时工具库：/koolshare/scripts/runtime_paths.sh" >&2
+	exit 1
+}
+. /koolshare/scripts/runtime_paths.sh
 
-if [ -x /koolshare/bin/dbus ]; then
-	DBUS=/koolshare/bin/dbus
-elif command -v dbus >/dev/null 2>&1; then
-	DBUS=dbus
-else
-	DBUS=""
-fi
+DBUS=$(mlclash_find_tool dbus) || DBUS=""
 
 unalias mm_log >/dev/null 2>&1
 unalias echo >/dev/null 2>&1
@@ -49,71 +48,78 @@ killall -q -9 mihomo 2>/dev/null
 mm_log "清理 iptables 规则（含 DNS/QUIC/MSS）"
 LANIF=$(nvram get lan_ifname 2>/dev/null)
 [ -n "$LANIF" ] || LANIF=br0
+ipt=$(mlclash_find_tool iptables) || ipt=
+ipt6=$(mlclash_find_tool ip6tables) || ipt6=
 # nat：透明代理链（多次删除，防止重复插入的残留），含 2.x 旧链
-for chain in MLCLASH MIHOMO; do
+if [ -n "$ipt" ]; then
+	for chain in MLCLASH MIHOMO; do
 	i=0
 	while [ $i -lt 5 ]; do
-		iptables -t nat -D PREROUTING -i "$LANIF" -j "$chain" 2>/dev/null || break
+			"$ipt" -t nat -D PREROUTING -i "$LANIF" -j "$chain" 2>/dev/null || break
 		i=$((i + 1))
 	done
-	iptables -t nat -F "$chain" 2>/dev/null
-	iptables -t nat -X "$chain" 2>/dev/null
-done
-for chain in MLCLASH_OUT MIHOMO_OUT; do
+		"$ipt" -t nat -F "$chain" 2>/dev/null
+		"$ipt" -t nat -X "$chain" 2>/dev/null
+	done
+	for chain in MLCLASH_OUT MIHOMO_OUT; do
 	i=0
 	while [ $i -lt 5 ]; do
-		iptables -t nat -D OUTPUT -j "$chain" 2>/dev/null || break
+			"$ipt" -t nat -D OUTPUT -j "$chain" 2>/dev/null || break
 		i=$((i + 1))
 	done
-	iptables -t nat -F "$chain" 2>/dev/null
-	iptables -t nat -X "$chain" 2>/dev/null
-done
+		"$ipt" -t nat -F "$chain" 2>/dev/null
+		"$ipt" -t nat -X "$chain" 2>/dev/null
+	done
 
-# filter：阻断 QUIC 的规则
-i=0
-while [ $i -lt 5 ]; do
-	iptables -D FORWARD -p udp --dport 443 -j REJECT 2>/dev/null || break
-	i=$((i + 1))
-done
+	# filter：阻断 QUIC 的规则
+	i=0
+	while [ $i -lt 5 ]; do
+		"$ipt" -D FORWARD -p udp --dport 443 -j REJECT 2>/dev/null || break
+		i=$((i + 1))
+	done
 
-# mangle：1.7.2 起加的 TCP MSS 钳制
-i=0
-while [ $i -lt 5 ]; do
-	iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
-	i=$((i + 1))
-done
+	# mangle：1.7.2 起加的 TCP MSS 钳制
+	i=0
+	while [ $i -lt 5 ]; do
+		"$ipt" -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
+		i=$((i + 1))
+	done
+fi
 
 # IPv6：MLCLASH6/MLCLASH6_OUT 链、QUIC 与 MSS
-if command -v ip6tables >/dev/null 2>&1; then
+if [ -n "$ipt6" ]; then
 	for chain in MLCLASH6 MLCLASH6_OUT; do
 		i=0
 		while [ $i -lt 5 ]; do
 			if [ "$chain" = "MLCLASH6" ]; then
-				ip6tables -t nat -D PREROUTING -i "$LANIF" -j "$chain" 2>/dev/null || break
+				"$ipt6" -t nat -D PREROUTING -i "$LANIF" -j "$chain" 2>/dev/null || break
 			else
-				ip6tables -t nat -D OUTPUT -j "$chain" 2>/dev/null || break
+				"$ipt6" -t nat -D OUTPUT -j "$chain" 2>/dev/null || break
 			fi
 			i=$((i + 1))
 		done
-		ip6tables -t nat -F "$chain" 2>/dev/null
-		ip6tables -t nat -X "$chain" 2>/dev/null
+		"$ipt6" -t nat -F "$chain" 2>/dev/null
+		"$ipt6" -t nat -X "$chain" 2>/dev/null
 	done
 	i=0
 	while [ $i -lt 5 ]; do
-		ip6tables -D FORWARD -p udp --dport 443 -j REJECT 2>/dev/null || break
+		"$ipt6" -D FORWARD -p udp --dport 443 -j REJECT 2>/dev/null || break
 		i=$((i + 1))
 	done
 	i=0
 	while [ $i -lt 3 ]; do
-		ip6tables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
+		"$ipt6" -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
 		i=$((i + 1))
 	done
 fi
 
 mm_log "删除程序文件"
 rm -f /koolshare/bin/mihomo
+rm -f /koolshare/bin/mihomo.buildinfo
+rm -f /koolshare/bin/mihomo.sha256
 rm -f /koolshare/bin/mlclash-panel /koolshare/bin/mihomo-panel
-rm -f /koolshare/scripts/mlclash_ctl.sh /koolshare/scripts/mihomo_ctl.sh
+rm -f /koolshare/scripts/mlclash_ctl.sh /koolshare/scripts/mihomo_ctl.sh \
+	/koolshare/scripts/runtime_paths.sh
 rm -f /koolshare/webs/Module_mlclash.asp /koolshare/webs/Module_mihomo.asp
 rm -f /koolshare/res/icon-mlclash.png /koolshare/res/icon-mihomo.png
 rm -f /koolshare/init.d/S99mlclash.sh /koolshare/init.d/N99mlclash.sh

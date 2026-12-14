@@ -13,6 +13,11 @@ OLD_BASE=$JFFS/mihomo-merlin
 SCRIPTS=$JFFS/scripts
 KEEP=0
 [ "${1:-}" = "--keep-data" ] && KEEP=1
+[ -r "$BASE/scripts/runtime_paths.sh" ] || {
+	echo "缺少固件运行时工具库：$BASE/scripts/runtime_paths.sh" >&2
+	exit 1
+}
+. "$BASE/scripts/runtime_paths.sh"
 
 mm_log() { echo "【$(date '+%Y-%m-%d %H:%M:%S')】: $*"; }
 
@@ -43,57 +48,59 @@ remove_hook "$SCRIPTS/services-stop"
 remove_hook "$SCRIPTS/nat-start"
 
 # 兜底清理 iptables（正常情况下 ctl stop / 面板退出时已经清过）
-if command -v iptables >/dev/null 2>&1; then
+ipt=$(mlclash_find_tool iptables) || ipt=
+if [ -n "$ipt" ]; then
 	lanif=$(nvram get lan_ifname 2>/dev/null)
 	[ -n "$lanif" ] || lanif=br0
 	for chain in MLCLASH MIHOMO; do
 		i=0
 		while [ "$i" -lt 5 ]; do
-			iptables -t nat -D PREROUTING -i "$lanif" -j "$chain" 2>/dev/null || break
+			"$ipt" -t nat -D PREROUTING -i "$lanif" -j "$chain" 2>/dev/null || break
 			i=$((i + 1))
 		done
-		iptables -t nat -F "$chain" 2>/dev/null
-		iptables -t nat -X "$chain" 2>/dev/null
+		"$ipt" -t nat -F "$chain" 2>/dev/null
+		"$ipt" -t nat -X "$chain" 2>/dev/null
 	done
 	for chain in MLCLASH_OUT MIHOMO_OUT; do
 		i=0
 		while [ "$i" -lt 5 ]; do
-			iptables -t nat -D OUTPUT -j "$chain" 2>/dev/null || break
+			"$ipt" -t nat -D OUTPUT -j "$chain" 2>/dev/null || break
 			i=$((i + 1))
 		done
-		iptables -t nat -F "$chain" 2>/dev/null
-		iptables -t nat -X "$chain" 2>/dev/null
+		"$ipt" -t nat -F "$chain" 2>/dev/null
+		"$ipt" -t nat -X "$chain" 2>/dev/null
 	done
-	iptables -D FORWARD -p udp --dport 443 -j REJECT 2>/dev/null
+	"$ipt" -D FORWARD -p udp --dport 443 -j REJECT 2>/dev/null
 	i=0
 	while [ "$i" -lt 3 ]; do
-		iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
+		"$ipt" -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
 		i=$((i + 1))
 	done
 fi
 
-if command -v ip6tables >/dev/null 2>&1; then
+ipt6=$(mlclash_find_tool ip6tables) || ipt6=
+if [ -n "$ipt6" ]; then
 	for chain in MLCLASH6 MLCLASH6_OUT; do
 		i=0
 		while [ "$i" -lt 5 ]; do
 			if [ "$chain" = "MLCLASH6" ]; then
-				ip6tables -t nat -D PREROUTING -i "$lanif" -j "$chain" 2>/dev/null || break
+				"$ipt6" -t nat -D PREROUTING -i "$lanif" -j "$chain" 2>/dev/null || break
 			else
-				ip6tables -t nat -D OUTPUT -j "$chain" 2>/dev/null || break
+				"$ipt6" -t nat -D OUTPUT -j "$chain" 2>/dev/null || break
 			fi
 			i=$((i + 1))
 		done
-		ip6tables -t nat -F "$chain" 2>/dev/null
-		ip6tables -t nat -X "$chain" 2>/dev/null
+		"$ipt6" -t nat -F "$chain" 2>/dev/null
+		"$ipt6" -t nat -X "$chain" 2>/dev/null
 	done
 	i=0
 	while [ "$i" -lt 5 ]; do
-		ip6tables -D FORWARD -p udp --dport 443 -j REJECT 2>/dev/null || break
+		"$ipt6" -D FORWARD -p udp --dport 443 -j REJECT 2>/dev/null || break
 		i=$((i + 1))
 	done
 	i=0
 	while [ "$i" -lt 3 ]; do
-		ip6tables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
+		"$ipt6" -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
 		i=$((i + 1))
 	done
 fi

@@ -168,9 +168,20 @@ func TestMetadataStagesSurviveJanitorAndRejectStaleCandidates(t *testing.T) {
 	if err := os.WriteFile(legacyTemp, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	staleTemp := filepath.Join(a.dataDir, "stale.tmp")
+	if err := os.WriteFile(staleTemp, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(staleTemp, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
 	a.CleanupStorage()
-	if _, err := os.Stat(legacyTemp); !os.IsNotExist(err) {
-		t.Fatalf("janitor did not remove ordinary temporary file %v", err)
+	if _, err := os.Stat(legacyTemp); err != nil {
+		t.Fatalf("janitor removed a fresh temporary file that another writer may own: %v", err)
+	}
+	if _, err := os.Stat(staleTemp); !os.IsNotExist(err) {
+		t.Fatalf("janitor did not remove a stale temporary file: %v", err)
 	}
 	for _, stage := range []string{settingsStage, subStage, secondStage} {
 		info, err := os.Stat(stage)

@@ -195,6 +195,19 @@ def check_boot():
         errors.append("boot() 调用了未定义的函数: " + ", ".join(missing))
 
 
+def check_feature_contracts():
+    contracts = [
+        ("js/views/connections.js", ["不可读取", "fd.reason", "fd.nearLimit"]),
+        ("js/views/subs.js", ["profileImportNotice", "importNotice.message"]),
+        ("js/views/settings.js", ["restartRequired", "是否即时生效"]),
+    ]
+    for relpath, needles in contracts:
+        body = read(os.path.join(ROOT, relpath))
+        for needle in needles:
+            if needle not in body:
+                errors.append(f"{relpath} 缺少前端契约文本或字段: {needle}")
+
+
 def main():
     html = read(os.path.join(ROOT, "index.html"))
     parser = check_html(html)
@@ -205,6 +218,7 @@ def main():
     check_css()
     check_views()
     check_boot()
+    check_feature_contracts()
 
     if os.path.exists(os.path.join(ROOT, "app.js")):
         warnings.append("cmd/mlclash-panel/web/app.js 仍存在（旧面板，已不再被 index.html 引用；P5 删除）")
@@ -217,7 +231,7 @@ def main():
             print("   -", e)
         return 1
     print(f"✅ 前端检查通过：HTML 结构 / id 引用 / JS 语法 / 脚本顺序与版本戳 / 禁用模式 / "
-          f"CSS 类名 / 视图注册 / boot 调用")
+          f"CSS 类名 / 视图注册 / boot 调用 / 功能契约")
     return 0
 
 

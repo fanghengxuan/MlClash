@@ -29,5 +29,14 @@ jobs:
       - name: Merlin 安装冒烟
         run: sh tests/merlin_install_smoke.sh
 
+      - name: 内核供应链负向检查
+        run: |
+          sh -n build.sh
+          sh -n tools/build-kernel-official.sh
+          sh tests/kernel_build_test.sh
+
+      - name: 固件工具探针回归
+        run: sh tests/runtime_tool_probe_test.sh
+
       - name: 单元测试
         run: go test ./... -count=1

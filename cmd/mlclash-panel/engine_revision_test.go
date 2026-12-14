@@ -197,7 +197,9 @@ func TestEngineResourceApplicationRejectsConsumedStaleAndStopped(t *testing.T) {
 			t.Fatal(err)
 		}
 		old := committedRuleResource{ruleGeoSite, ruleGeoSite.signature(a)}
-		a.saveGeoMeta(GeoDataMeta{Source: "replacement local source", Size: geoSiteMinBytes + 1024})
+		if err := writeJSONAtomic(a.geoSiteMetaPath(), GeoDataMeta{Source: "replacement local source", Size: geoSiteMinBytes + 1024}); err != nil {
+			t.Fatal(err)
+		}
 		if result, err := e.reloadResource(initial, old); result != actionSkipped || err != nil {
 			t.Fatalf("已变更的旧来源应跳过：%v, %v", result, err)
 		}

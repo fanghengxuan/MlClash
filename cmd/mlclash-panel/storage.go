@@ -101,9 +101,16 @@ func (a *App) storageReport() StorageReport {
 }
 
 // CleanupStorage 清理无用文件，返回释放的字节数与执行明细。
-func (a *App) CleanupStorage() (int64, []string) {
-	var freed int64
-	var steps []string
+func (a *App) CleanupStorage() (freed int64, steps []string) {
+	lock, err := acquireAtomicRecoveryLock(a.dataDir)
+	if err != nil {
+		return 0, []string{"获取存储清理锁失败：" + err.Error()}
+	}
+	defer func() {
+		if err := lock.Release(); err != nil {
+			steps = append(steps, "释放存储清理锁失败："+err.Error())
+		}
+	}()
 
 	// 1) 订阅已删除的节点文件与原始缓存
 	a.mu.RLock()
@@ -141,12 +148,15 @@ func (a *App) CleanupStorage() (int64, []string) {
 	removeOrphans("providers", ".json", "节点文件")
 	removeOrphans("cache", ".sub", "原始订阅缓存")
 
-	// 2) 残留临时文件
+	// 2) 残留临时文件。只清理超过一天的工作文件，避免 janitor 与正在写入
+	// 的订阅、规则或元数据发布争用同一个临时文件。
 	_ = filepath.Walk(a.dataDir, func(p string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return nil
 		}
-		if strings.HasSuffix(p, ".tmp") {
+		name := info.Name()
+		isWorkFile := strings.HasSuffix(name, ".tmp")
+		if isWorkFile && time.Since(info.ModTime()) >= 24*time.Hour {
 			if os.Remove(p) == nil {
 				freed += info.Size()
 				steps = append(steps, "删除临时文件："+filepath.Base(p))

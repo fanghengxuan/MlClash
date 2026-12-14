@@ -14,7 +14,7 @@
 
 **MlClash** 是运行在华硕路由器（Asuswrt-Merlin / gnuton 固件）上的 mihomo 代理插件。一个安装包里包含 mihomo slim 内核、IPv4/IPv6 透明代理和 Web 面板，不需要旁路由、Docker 或额外控制器：局域网设备连上 Wi-Fi 即走代理。
 
-> 当前版本 **3.2.0**：新增节点出口质量检测，自动选择会排除被标记为代理 / VPN / Tor 的风险节点。详见 [CHANGELOG.md](CHANGELOG.md)。
+> 当前版本 **3.2.1**：固定 MetaCubeX/mihomo v1.19.35 内核来源与摘要，并加固安装和在线更新。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 核心功能
 

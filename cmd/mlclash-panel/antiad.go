@@ -41,16 +41,13 @@ func (a *App) loadAntiAdMeta() AntiAdMeta {
 	return m
 }
 
-func (a *App) saveAntiAdMeta(m AntiAdMeta) {
-	if b, err := json.Marshal(m); err == nil {
-		_ = os.WriteFile(a.antiAdMetaPath(), b, 0o644)
-	}
-}
-
 func (a *App) antiAdReady() bool {
 	fi, err := os.Stat(a.antiAdPath())
 	if err != nil || fi.IsDir() || fi.Size() < antiAdMinBytes || fi.Size() > antiAdMaxBytes {
 		return false
+	}
+	if _, present, valid := atomicManifestGeneration(a.antiAdPath()); present {
+		return valid
 	}
 	m := a.loadAntiAdMeta()
 	return m.UpdatedAt > 0 && m.Size == fi.Size()
@@ -69,11 +66,16 @@ func (a *App) antiAdStatus() map[string]any {
 	if err == nil && !fi.IsDir() {
 		st["size"] = fi.Size()
 	}
+	addRuleResourceRuntime(st, a.ruleResourceRuntime(ruleAntiAd))
 	return st
 }
 
 // validateAntiAd 用最小配置让内核真正加载 mrs 规则集。
 func (a *App) validateAntiAd() error {
+	return a.validateAntiAdFile(a.antiAdPath())
+}
+
+func (a *App) validateAntiAdFile(candidate string) error {
 	probe := map[string]any{
 		"mixed-port":          0,
 		"redir-port":          0,
@@ -86,7 +88,7 @@ func (a *App) validateAntiAd() error {
 				"type":     "file",
 				"behavior": "domain",
 				"format":   "mrs",
-				"path":     a.antiAdPath(),
+				"path":     candidate,
 			},
 		},
 		"rules": []any{"RULE-SET,anti-ad,REJECT", "MATCH,DIRECT"},
@@ -122,7 +124,19 @@ func (a *App) ensureAntiAdLocked(force bool) error {
 	if !force && hasFile {
 		a.prog("antiad", "增强广告规则", "check", "校验已有 anti-AD 规则…", false, false)
 		if err := a.validateAntiAd(); err == nil {
-			a.saveAntiAdMeta(AntiAdMeta{UpdatedAt: fi.ModTime().Unix(), Source: "本地已有文件", Size: fi.Size()})
+			body, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return readErr
+			}
+			metaBody, marshalErr := json.Marshal(AntiAdMeta{UpdatedAt: fi.ModTime().Unix(), Source: "本地已有文件", Size: fi.Size()})
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if err := publishValidatedFile(a.dataDir, path, body, 0o644, a.antiAdReady, func(string) ([]atomicSidecar, error) {
+				return []atomicSidecar{{path: a.antiAdMetaPath(), body: metaBody, perm: 0o644}}, nil
+			}); err != nil {
+				return fmt.Errorf("提交已有 anti-AD 代失败: %v", err)
+			}
 			return nil
 		} else {
 			a.addLog("warning", "已有 anti-AD 规则校验失败，尝试重新下载："+err.Error())
@@ -144,36 +158,19 @@ func (a *App) ensureAntiAdLocked(force bool) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return fmt.Errorf("创建规则目录失败: %v", err)
 		}
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, body, 0o644); err != nil {
-			lastErr = err
-			continue
-		}
-		old := path + ".old"
-		_ = os.Remove(old)
-		if hasFile {
-			_ = os.Rename(path, old)
-		}
-		if err := os.Rename(tmp, path); err != nil {
-			_ = os.Remove(tmp)
-			if fileExists(old) {
-				_ = os.Rename(old, path)
+		metaBody, _ := json.Marshal(AntiAdMeta{UpdatedAt: time.Now().Unix(), Source: src, Size: int64(len(body))})
+		err = publishValidatedFile(a.dataDir, path, body, 0o644, a.antiAdReady, func(candidate string) ([]atomicSidecar, error) {
+			if err := a.validateAntiAdFile(candidate); err != nil {
+				return nil, err
 			}
+			return []atomicSidecar{{path: a.antiAdMetaPath(), body: metaBody, perm: 0o644}}, nil
+		})
+		if err != nil {
 			lastErr = err
 			continue
 		}
-		if err := a.validateAntiAd(); err != nil {
-			_ = os.Remove(path)
-			if fileExists(old) {
-				_ = os.Rename(old, path)
-			}
-			lastErr = err
-			continue
-		}
-		_ = os.Remove(old)
-		a.saveAntiAdMeta(AntiAdMeta{UpdatedAt: time.Now().Unix(), Source: src, Size: int64(len(body))})
-		a.prog("antiad", "增强广告规则", "done", "增强广告规则已更新", true, false)
-		a.addLog("info", fmt.Sprintf("增强广告规则已更新（来源 %s，%d 字节）", src, len(body)))
+		a.prog("antiad", "增强广告规则", "done", "增强广告规则文件已下载并通过校验", true, false)
+		a.addLog("info", fmt.Sprintf("增强广告规则已下载并通过校验（来源 %s，%d 字节）", src, len(body)))
 		return nil
 	}
 	msg := "下载失败"

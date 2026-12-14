@@ -62,7 +62,8 @@ func TestInspectELF(t *testing.T) {
 	}
 
 	// 真实的 armv7 内核（构建缓存里有就用，没有就跳过）
-	candidate := filepath.Join(".cache", "mihomo-linux-armv7-1.19.33")
+	candidate := filepath.Join("..", "..", ".cache", "kernel",
+		"mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1")
 	if b, err := os.ReadFile(candidate); err == nil {
 		if err := inspectELF(b); err != nil {
 			t.Fatalf("真实 armv7 内核应通过校验，却被拒绝: %v", err)

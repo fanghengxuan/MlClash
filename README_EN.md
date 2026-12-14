@@ -14,7 +14,7 @@
 
 **MlClash** is a mihomo proxy plugin for ASUS Merlin routers (Asuswrt-Merlin / gnuton). One package bundles the mihomo slim core, transparent IPv4/IPv6 forwarding and a web panel. No side router, Docker container or external controller is required — LAN devices go through the proxy as soon as they join Wi-Fi.
 
-> Current version **3.2.0**: adds node exit-IP quality checks; URL-test groups now exclude nodes flagged as proxy / VPN / Tor. See [CHANGELOG.md](CHANGELOG.md).
+> Current version **3.2.1**: pins the MetaCubeX/mihomo v1.19.35 kernel source and digests and hardens package and online updates. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Core features
 

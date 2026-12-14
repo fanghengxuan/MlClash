@@ -21,7 +21,7 @@
 ```json
 {
   "ok": true,
-  "panel": { "version": "3.2.0", "uptime": 812, "platform": "linux/arm", "dataDir": "/koolshare/mlclash" },
+  "panel": { "version": "3.2.1", "uptime": 812, "platform": "linux/arm", "dataDir": "/koolshare/mlclash" },
   "engine": {
     "running": true,
     "wanted": true,
@@ -31,7 +31,7 @@
     "restartAt": "03:00",
     "lastRestartAt": 1792942000,
     "nextRestartAt": 1793028400,
-    "version": "1.19.33",
+    "version": "v1.19.35",
     "pid": 30211,
     "uptime": 720,
     "mode": "rule",
@@ -39,7 +39,15 @@
     "redirPort": 3333,
     "mixedPort": 7890,
     "mixedPortActual": 7890,
-    "memory": 42.7
+    "memory": 42.7,
+    "fd": {
+      "state": "observed",
+      "open": 812,
+      "softLimit": 4096,
+      "hardLimit": 4096,
+      "usageRatio": 0.1982421875,
+      "nearLimit": false
+    }
   },
   "net": { "uploadSpeed": 12543, "downloadSpeed": 861233, "upTotal": 1234567, "downTotal": 98765432, "connections": 87 },
   "iptables": { "applied": true, "lastApply": 1792942000, "blockQuic": true },
@@ -49,7 +57,9 @@
 
 `engine.wanted` 表示用户期望内核运行（数据目录中的 `enabled` 标记）。`autoRecover` 记录连续失败次数、最近错误、下次重试时间和最近恢复成功时间。`restartEvery` 以小时为单位，`restartAt` 为 `HH:MM` 或空字符串。恢复和定时重启的时间戳为 `0` 时表示当前没有对应时间。
 
-`version`、`pid`、`uptime`、`mode`、`redirPort`、`mixedPort` 和 `memory` 只在内核运行时返回，`memory` 以 MiB 为单位。`modeActual` 和 `mixedPortActual` 在取得内核生效配置时返回。`net` 使用最近的流量和连接采样，停机时可能仍包含上一次采样值。速率以字节/秒为单位，累计流量以字节为单位。
+`version`、`pid`、`uptime`、`mode`、`redirPort`、`mixedPort`、`memory` 和 `fd` 只在内核运行时返回，`memory` 以 MiB 为单位。`modeActual` 和 `mixedPortActual` 在取得内核生效配置时返回。`net` 使用最近的流量和连接采样，停机时可能仍包含上一次采样值。速率以字节/秒为单位，累计流量以字节为单位。
+
+Linux 下 `fd` 只读 `/proc/<mihomo-pid>/fd` 和 `/proc/<mihomo-pid>/limits`：`open` 是当前 FD 数，`softLimit`/`hardLimit` 是 RLIMIT_NOFILE，`usageRatio=open/softLimit`，达到 80% 时 `nearLimit=true`。平台不支持、权限不可读、PID 尚不可用或进程已退出时，`state` 分别为 `unsupported`、`unknown`、`unknown`、`exited`，并给出 `reason`；不用猜测值填充数值字段。无限限制使用 `softUnlimited`/`hardUnlimited:true` 并省略对应数值。面板不会自动修改软硬上限。
 
 ### `GET /api/settings` / `PUT /api/settings`
 
@@ -115,13 +125,19 @@
       "updatedAt": 1792941900,
       "status": "ok",              // ok | error | never
       "error": "",
-      "traffic": { "upload": 10737418240, "download": 107374182400, "total": 536870912000, "expire": 1795000000 }
+      "traffic": { "upload": 10737418240, "download": 107374182400, "total": 536870912000, "expire": 1795000000 },
+      "profileImportNotice": {
+        "message": "仅作为节点导入，以下字段不会成为 MlClash 运行配置",
+        "fields": ["rules", "proxy-groups", "dns", "sniffer"]
+      }
     }
   ]
 }
 ```
 
 `url` 在响应里对 token 部分打码；前端编辑时通过 `GET /api/subs/{id}?reveal=1` 取原文。
+
+Clash profile 按 mihomo file proxy-provider 的实际消费范围分类：只有顶层 `proxies` 会被 MlClash 消费；`keys`、`proxy-providers`、`payload`、`providers`、`nodes`、`servers` 和平台元数据是合法但不被消费的来源字段，已知运行字段及未来未知扩展同样不被消费。除 `proxies` 外的全部顶层字段都会进入“不会成为 MlClash 运行配置”提示，因此 `tls`、`tuic-server`、`clash-for-android`、`external-controller-*` 和未知扩展不会被隐藏，也不会因是合法来源元数据而漏报。`profileImportNotice` 会随订阅持久化并在列表、详情、新增、更新和刷新响应中出现；刷新后字段消失时旧提示会被清除。订阅仍只导入 `proxies` 语义，原 profile 文本和订阅 URL 不会被改写。
 
 ### `POST /api/subs`
 
@@ -201,11 +217,12 @@ SSE 断线由前端自动重连（EventSource 自带）。
   "ok": true,
   "kernel": {
     "path": "/koolshare/bin/mihomo",
-    "version": "Mihomo Meta v1.19.33 linux arm with go1.26.10",
-    "size": 7973176,
-    "sha256": "6bc1f3ecc6c8…",
+    "version": "Mihomo Meta v1.19.35 linux arm with go1.26.12",
+    "size": 7919244,
+    "sha256": "b842f4ec34bec1532971bcf48b7e24d8c4813b180cb0fd9095a472dd86b82861",
+    "buildInfoSha256": "bed7e625961c53e8698744ecd6a661f5edb8c11664776515c46684f13e4780e1",
     "modTime": 1793036000,
-    "backupVersion": "Mihomo Meta v1.19.33 …",
+    "backupVersion": "Mihomo Meta v1.19.35 …",
     "backupTime": 1793030000
   }
 }
@@ -230,9 +247,17 @@ SSE 断线由前端自动重连（EventSource 自带）。
 6. 替换 → 若引擎在运行则重启；**启动失败会自动回滚到旧内核**
 
 ```json
-{ "ok": true, "message": "内核已更新并重启", "version": "Mihomo Meta v1.19.33 …",
+{ "ok": true, "message": "内核已更新并重启", "version": "Mihomo Meta v1.19.35 …",
   "restarted": true, "kernel": { "…": "同上" } }
 ```
+
+面板在线更新只下载本项目 Release 中的固定内核及 buildinfo。两者和实际 SHA
+记录在原文件同目录独立暂存、fsync、复验后提交；持久 journal 在提交前记录旧/新
+摘要。启动和更新入口通过跨进程 flock 先恢复未决事务；候选启动或 API 探测失败
+会恢复旧组合并重新启动、验证旧核，仍失败则保留明确的 `rollback_failed` 状态。
+启动动作 skipped、错误、API 空版本或其他版本均不会计为成功；同步恢复失败时
+handler 返回 500，并保留 journal、旧备份与 stage 供启动或下一次入口幂等恢复。
+不再动态信任 fork 的 `slim-*` Release。
 
 校验失败返回 400，例如：
 
@@ -271,7 +296,11 @@ SSE 断线由前端自动重连（EventSource 自带）。
 
 国内规则集（`GEOSITE,cn,DIRECT` 域名规则 + `RULE-SET,cn-ip,DIRECT` IP 规则）的订阅与更新；开启增强广告时同一接口也会更新 anti-AD mrs。
 
-`GET /api/rules/set` → `{"meta":{"count":8123,"bytes":180422,"updatedAt":…,"source":…},"geosite":{"present":true,"ready":true,"size":4354422,"updatedAt":…,"count":110177,"source":"https://…/geosite.dat"},"geoip":{"present":false,"ready":false,"size":0,"updatedAt":0,"source":""},"antiAd":{"present":false,"ready":false,"size":0,"updatedAt":0,"source":""},"auto":true,"hours":24,"preset":[…]}`
+`GET /api/rules/set` → `{"meta":{"count":8123,"bytes":180422,"updatedAt":…,"source":…},"geosite":{"present":true,"ready":true,"downloadValidated":true,"effective":false,"restartRequired":true,"runtimeState":"restart_required","size":4354422,"updatedAt":…,"count":110177,"source":"https://…/geosite.dat"},"geoip":{…},"antiAd":{…},"auto":true,"hours":24,"preset":[…]}`
+
+`ready`/`downloadValidated` 只表示文件存在并通过了对应校验；`effective` 表示运行中的 mihomo 已从当前文件代加载规则；`restartRequired=true` 表示文件已更新但运行内核仍使用旧缓存。`runtimeState` 为 `effective`、`restart_required`、`unknown`、`kernel_stopped` 或 `not_configured`。内核未运行时不会错误声称即时生效。
+
+Geo/GeoIP/anti-AD 的主文件、stamp 和 meta 通过持久 journal 与提交 manifest 发布，manifest 最后写入。读取方只有在 manifest 中全部文件摘要一致时才把资源视为同一代；中断事务会在面板读取资源前恢复为完整新代或完整旧代。普通 `/configs` 热重载不能证明 mihomo 的 Geo matcher 缓存已刷新，因此不会提升 `effective` 所使用的内核启动代。
 
 `GET /api/rules/set` 还会返回可选预设：
 
@@ -282,7 +311,7 @@ SSE 断线由前端自动重连（EventSource 自带）。
   {"id":"loyalsoldier","name":"Loyalsoldier/geoip","lines":"≈10000"}]}
 ```
 
-`POST /api/rules/update` 支持 `{"preset":"17mon"}` 或 `{"url":"…"}`（显式 url 优先）→ 下载 → 校验 CIDR → 原子替换 → 同时更新 `geosite.dat`（开启 `geoipEnable` 时也更新 `geoip.metadb`、开启 `adBlock` 时更新 anti-AD mrs）→ 热重载内核。响应额外带 `geosite` / `geoip` / `antiAd` 状态；下载失败时分别返回 `geositeError` / `geoipError` / `antiAdError`，但 IP 规则仍会成功应用。
+`POST /api/rules/update` 支持 `{"preset":"17mon"}` 或 `{"url":"…"}`（显式 url 优先）→ 下载 → 校验 CIDR → 原子替换 → 同时下载校验 `geosite.dat`（开启 `geoipEnable` 时也更新 `geoip.metadb`、开启 `adBlock` 时更新 anti-AD mrs）。不会自动重启内核，也不会把文件更新宣称成运行缓存已刷新。响应中的 `geosite` / `geoip` / `antiAd` 均带上述 `effective`、`restartRequired` 和 `runtimeState` 字段；下载失败时分别返回 `geositeError` / `geoipError` / `antiAdError`，但 IP 规则仍会成功应用。
 
 ### `GET /api/netinfo`
 
@@ -312,7 +341,7 @@ SSE 断线由前端自动重连（EventSource 自带）。
 
 #### `GET /api/service`
 ```json
-{"ok":true,"core":{"reachable":true,"version":"Mihomo Meta v1.19.33","apiLatencyMs":3},
+{"ok":true,"core":{"reachable":true,"version":"Mihomo Meta v1.19.35","apiLatencyMs":3},
  "iptables":{"applied":true,"lastApply":1761700000},"ports":{"redir":3333,"mixed":7890},
  "mode":"rule","modeActual":"rule"}
 ```

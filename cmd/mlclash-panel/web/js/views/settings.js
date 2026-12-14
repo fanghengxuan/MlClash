@@ -733,6 +733,27 @@
   }
 
   /* ---------- 4.9.4 ruleset ---------- */
+  function ruleRuntimeRow(label, res) {
+    var text = '无有效文件';
+    var kind = '';
+    if (res && res.downloadValidated) {
+      if (res.effective) {
+        text = '已生效';
+        kind = 'ok';
+      } else if (res.restartRequired) {
+        text = '未生效，重启内核后生效（未自动重启）';
+        kind = 'warn';
+      } else if (res.runtimeState === 'kernel_stopped') {
+        text = '未生效；下次启动内核时加载';
+      } else if (res.runtimeState === 'not_configured') {
+        text = '当前运行配置未使用';
+      } else {
+        text = '运行状态未知';
+        kind = 'warn';
+      }
+    }
+    return readonlyRow(label + '是否即时生效', text, kind);
+  }
   function rulesetMetaRows() {
     var rs = state().ruleset;
     var meta = (rs && rs.meta) || null;
@@ -744,22 +765,25 @@
         readonlyRow('IP 大小', meta.bytes != null ? MM.fmt.bytes(meta.bytes) : '—') +
         readonlyRow('IP 更新时间', meta.updatedAt ? MM.fmt.time(meta.updatedAt) : '—') +
         readonlyRow('IP 来源', meta.source || '—');
-    var geoState = geo && geo.ready ? ((geo.count ? Number(geo.count) : 0) + ' 条域名')
+    var geoState = geo && geo.ready ? ('已下载并通过校验' + (geo.count ? ' · ' + Number(geo.count) + ' 条域名' : ''))
       : (geo && geo.present ? '未就绪' : '未下载');
     var geoip = (rs && rs.geoip) || null;
     var geoipState = geoip && geoip.ready
-      ? ('已下载' + (geoip.size ? ' · ' + MM.fmt.bytes(geoip.size) : ''))
+      ? ('已下载并通过校验' + (geoip.size ? ' · ' + MM.fmt.bytes(geoip.size) : ''))
       : (geoip && geoip.present ? '未就绪' : '未下载');
     var anti = (rs && rs.antiAd) || null;
     var antiState = anti && anti.ready
-      ? ('已下载' + (anti.size ? ' · ' + MM.fmt.bytes(anti.size) : ''))
+      ? ('已下载并通过校验' + (anti.size ? ' · ' + MM.fmt.bytes(anti.size) : ''))
       : (anti && anti.present ? '未就绪' : '未下载');
     return ipRows +
       readonlyRow('域名规则', geoState, geo && geo.ready ? 'ok' : 'warn') +
+      ruleRuntimeRow('域名规则', geo) +
       readonlyRow('域名更新时间', geo && geo.updatedAt ? MM.fmt.time(geo.updatedAt) : '—') +
       readonlyRow('GEOIP 数据库', geoipState, geoip && geoip.ready ? 'ok' : '') +
+      ruleRuntimeRow('GEOIP 数据库', geoip) +
       readonlyRow('GEOIP 更新时间', geoip && geoip.updatedAt ? MM.fmt.time(geoip.updatedAt) : '—') +
       readonlyRow('anti-AD 列表', antiState, anti && anti.ready ? 'ok' : '') +
+      ruleRuntimeRow('anti-AD 列表', anti) +
       readonlyRow('anti-AD 更新时间', anti && anti.updatedAt ? MM.fmt.time(anti.updatedAt) : '—');
   }
   function renderRuleset(container) {
@@ -773,10 +797,10 @@
       groupCard('更新',
         switchRow('ruleAutoUpdate', '自动更新') +
         inputRow('ruleIntervalH', '更新间隔（小时）', { type: 'number', min: 1, max: 720 }) +
-        actionRow('ruleupdate', '立即更新', '下载、校验 CIDR 并热重载内核', 'tonal')) +
+        actionRow('ruleupdate', '立即更新', '下载并通过校验；是否已生效见当前规则状态，本操作不重启内核', 'tonal')) +
       groupCard('IP 地理规则（可选）',
         switchRow('geoipEnable', 'GEOIP,CN 直连', '开启后下载 country.mmdb（约 7.6MB），按 IP 判定国内直连；默认关闭') +
-        noteBlock('开启后会在后台下载数据库，完成后自动热重载；存储紧张时建议保持关闭，cn-ip 已能兜底。')) +
+        noteBlock('开启后会在后台下载并校验数据库。运行内核可能仍在使用旧缓存，需要重启内核后才会生效；本面板不会自动重启内核。存储紧张时建议保持关闭，cn-ip 已能兜底。')) +
       groupCard('去广告',
         switchRow('adBlock', '拦截广告与统计域名',
           '优先使用 anti-AD 增强列表（约 10 万条，0.85MB），并用内置 category-ads-all 兜底；可能误杀，默认关闭') +
@@ -801,8 +825,11 @@
     var prog = MM.ui.progress('正在更新国内 IP 规则…');
     prog.add({ msg: '准备下载规则源…', at: Date.now() / 1000 });
     MM.api('/api/rules/update', { method: 'POST', body: body }).then(function (d) {
-      prog.add({ msg: d && d.meta ? '规则集已更新：' + (d.meta.count || 0) + ' 条' : '规则集已更新', done: true, at: Date.now() / 1000 });
-      MM.ui.toast('规则集已更新', 'ok');
+      var resources = [d && d.geosite, d && d.geoip, d && d.antiAd];
+      var restart = resources.some(function (item) { return !!(item && item.restartRequired); });
+      var updateText = restart ? '规则文件已更新并通过校验；重启内核后生效' : '规则文件已更新并通过校验';
+      prog.add({ msg: (d && d.meta ? '规则集文件已更新：' + (d.meta.count || 0) + ' 条；' : '') + updateText, done: true, at: Date.now() / 1000 });
+      MM.ui.toast(updateText, 'ok');
       return MM.data.loadRuleSet().catch(function () { return null; });
     }).then(function () {
       var host = refs.sub && refs.sub.querySelector('[data-r="meta"]');
