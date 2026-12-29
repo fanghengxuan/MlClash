@@ -44,18 +44,18 @@ for script in \
 done
 pass "构建、打包与安装脚本 sh -n"
 
-# 3.2.1 发布标识在所有发行面同步，避免覆盖旧 v3.2.0。
+# 3.2.2 发布标识在所有发行面同步，避免覆盖旧 v3.2.0。
 release_version=$(cat "$PROJ/plugin/version")
-[ "$release_version" = "3.2.1" ] || fail "plugin/version 不是 3.2.1"
-grep -Fq 'const panelVersion = "3.2.1"' "$PROJ/cmd/mlclash-panel/main.go" ||
+[ "$release_version" = "3.2.2" ] || fail "plugin/version 不是 3.2.2"
+grep -Fq 'const panelVersion = "3.2.2"' "$PROJ/cmd/mlclash-panel/main.go" ||
 	fail "panelVersion 未同步"
-grep -Fq 'var PKG_VERSION = "3.2.1"' "$PROJ/plugin/webs/Module_mlclash.asp" ||
+grep -Fq 'var PKG_VERSION = "3.2.2"' "$PROJ/plugin/webs/Module_mlclash.asp" ||
 	fail "ASP 版本未同步"
-grep -Fq "MM.VERSION = '3.2.1'" "$PROJ/cmd/mlclash-panel/web/js/00-core.js" ||
+grep -Fq "MM.VERSION = '3.2.2'" "$PROJ/cmd/mlclash-panel/web/js/00-core.js" ||
 	fail "Web 版本未同步"
-grep -Fq "default: '3.2.1'" "$PROJ/.github/workflows/release.yml" ||
+grep -Fq "default: '3.2.2'" "$PROJ/.github/workflows/release.yml" ||
 	fail "Release 默认版本未同步"
-pass "3.2.1 版本标识同步"
+pass "3.2.2 版本标识同步"
 
 if command -v shellcheck >/dev/null 2>&1; then
 	shellcheck -s sh "$PROJ/tools/build-kernel-official.sh" \
@@ -210,14 +210,14 @@ esac
 EOF
 chmod +x "$TMP/bin/gh"
 PATH="$TMP/bin:$PATH" GITHUB_REPOSITORY=owner/repo GH_MODE=missing \
-	"$PROJ/tools/check-release-tag.sh" 3.2.1 >/dev/null
+	"$PROJ/tools/check-release-tag.sh" 3.2.2 >/dev/null
 pass "新 Release tag 不存在时允许"
 expect_fail "已存在 Release tag 拒绝" \
 	env PATH="$TMP/bin:$PATH" GITHUB_REPOSITORY=owner/repo GH_MODE=exists \
-	"$PROJ/tools/check-release-tag.sh" 3.2.1
+	"$PROJ/tools/check-release-tag.sh" 3.2.2
 expect_fail "无法确认 tag 404 时拒绝" \
 	env PATH="$TMP/bin:$PATH" GITHUB_REPOSITORY=owner/repo GH_MODE=unknown \
-	"$PROJ/tools/check-release-tag.sh" 3.2.1
+	"$PROJ/tools/check-release-tag.sh" 3.2.2
 if grep -Fq -- '--clobber' "$PROJ/.github/workflows/release.yml"; then
 	fail "Release 工作流仍允许覆盖资产"
 fi

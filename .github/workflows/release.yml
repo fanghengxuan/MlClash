@@ -6,7 +6,7 @@ on:
       version:
         description: '插件版本（需与 plugin/version 一致，如 3.0.0）'
         required: true
-        default: '3.2.1'
+        default: '3.2.2'
       attach:
         description: '附加到已有 Release（v<version>），否则只上传 artifact'
         type: boolean

@@ -26,7 +26,7 @@ func TestSameVersion(t *testing.T) {
 
 func TestLatestKernelReleaseIsPinned(t *testing.T) {
 	tag, version, url, size := latestKernelRelease()
-	if tag != "v3.2.1" || version != "v1.19.35" {
+	if tag != "v3.2.2" || version != "v1.19.35" {
 		t.Fatalf("内核版本未固定：tag=%s version=%s", tag, version)
 	}
 	if url != kernelDownloadURL || size != 7919244 {
