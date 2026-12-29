@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -171,5 +173,29 @@ func TestBuildConfigQualityWiring(t *testing.T) {
 	}
 	if quality == nil || quality["hidden"] != true {
 		t.Errorf("质量检测组应为 hidden：%v", quality)
+	}
+}
+
+func TestNodeQualityProbeFallsBackViaSameClient(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/primary":
+			w.WriteHeader(http.StatusBadGateway)
+		case "/secondary":
+			_, _ = w.Write([]byte(`{"ip":"192.0.2.1","is_vpn":true}`))
+		default:
+			t.Errorf("unexpected request: %s", r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	primary, secondary := ipAPIURL, ipQualityURL
+	t.Cleanup(func() { ipAPIURL, ipQualityURL = primary, secondary })
+	ipAPIURL, ipQualityURL = server.URL+"/primary", server.URL+"/secondary"
+
+	got := probeQualityVia(context.Background(), server.Client())
+	if got.Level != "risky" || got.IP != "192.0.2.1" || got.Err != "" {
+		t.Fatalf("fallback did not classify node: %+v", got)
 	}
 }

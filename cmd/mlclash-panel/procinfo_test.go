@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -110,5 +111,33 @@ func TestStatusReportsRunningMihomoFDWithoutChangingLimits(t *testing.T) {
 	limits, err := os.ReadFile(filepath.Join(a.procRoot, strconv.Itoa(pid), "limits"))
 	if err != nil || string(limits) == "" {
 		t.Fatalf("limits fixture changed or disappeared: %v", err)
+	}
+}
+
+func TestStatusRequiresSessionForDiagnostics(t *testing.T) {
+	a := newBackendTestApp(t)
+	a.settings.PanelPassword = "enabled"
+	a.session = "active-session"
+
+	for _, token := range []string{"", "stale-session", a.session} {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "mmp_token", Value: token})
+		}
+		rec := httptest.NewRecorder()
+		a.handleStatus(rec, req)
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		var panel map[string]json.RawMessage
+		if err := json.Unmarshal(body["panel"], &panel); err != nil {
+			t.Fatal(err)
+		}
+		_, hasDataDir := panel["dataDir"]
+		_, hasNetwork := body["net"]
+		if authorized := token == a.session; hasDataDir != authorized || hasNetwork != authorized {
+			t.Fatalf("unexpected diagnostics visibility for %q: %s", token, rec.Body.String())
+		}
 	}
 }

@@ -62,7 +62,7 @@
     var checks = q.checks || {};
     var risk = !!(checks.proxy || checks.vpn || checks.tor);
     var text = (labels[q.level] || '未知');
-    if (q.level === 'good' || q.level === 'risky' || q.level === 'normal') {
+    if (q.checks) {
       text += ' · 代理/VPN ' + (checks.proxy || checks.vpn ? '是' : '否');
     }
     return { text: text, cls: q.level === 'risky' || risk ? 'warn' : '' };
@@ -162,10 +162,10 @@
           '<div class="sub-summary" data-ov="subList"></div>' +
         '</section>' +
         '<section class="card grid-span2 ov-net" data-ov="netCard" title="查看诊断">' +
-          '<div class="card-head"><h2>网络身份</h2><span class="spacer"></span><button class="link-btn" type="button" data-ov="ipqCheck">检测质量</button></div>' +
+          '<div class="card-head"><h2>网络身份</h2><span class="spacer"></span><button class="link-btn" type="button" data-ov="ipqCheck">检测出口 IP</button></div>' +
           '<div class="kv-list">' +
             '<div class="kv-row"><span class="k">局域网</span><span class="v mono" data-ov="vLan">—</span></div>' +
-            '<div class="kv-row"><span class="k">质量</span><span class="v" data-ov="vQuality">未检测</span></div>' +
+            '<div class="kv-row"><span class="k">当前节点质量</span><span class="v" data-ov="vQuality">未检测</span></div>' +
           '</div>' +
         '</section>' +
         '<section class="card grid-span4 ov-reach">' +
@@ -303,7 +303,10 @@
     MM.sched.once('ipq', function () {
       return MM.api('/api/ipquality?refresh=1');
     }).then(function (d) {
-      if (d && d.quality) MM.store.set({ ipq: d.quality });
+      if (d && d.quality) {
+        MM.store.set({ ipq: d.quality });
+        MM.ui.toast("出口 IP 质量：" + qualityText(d.quality).text);
+      }
     }).catch(function () {
       /* 静默：概览不因 IP 质量失败弹错误 */
     }).finally(function () {
@@ -512,16 +515,17 @@
   }
 
   function renderNet(st, running) {
+    var info = st.netinfo || {};
     var lan = panelAddress(st) || '—';
     setText(refs.vLan, lan);
     refs.vLan.title = lan;
 
-    var q = qualityText(running ? st.ipq : null);
+    var q = qualityText(running ? { level: info.nodeQuality || 'unknown' } : null);
     setText(refs.vQuality, q.text);
     refs.vQuality.className = 'v' + (q.cls ? ' ' + q.cls : '');
     refs.vQuality.title = q.text;
     refs.ipqCheck.disabled = ipqBusy;
-    setText(refs.ipqCheck, ipqBusy ? '检测中…' : '检测质量');
+    setText(refs.ipqCheck, ipqBusy ? '检测中…' : '检测出口 IP');
   }
 
   function createReachItem() {

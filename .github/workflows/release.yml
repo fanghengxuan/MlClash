@@ -32,16 +32,18 @@ jobs:
           cache: false
 
       - name: 校验发布版本
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          test "$(cat plugin/version)" = "${{ inputs.version }}"
-          test "${{ inputs.version }}" = "3.2.1"
+          test "$(cat plugin/version)" = "$RELEASE_VERSION"
 
       - name: 拒绝覆盖已有 Release tag
         if: ${{ inputs.attach }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          ./tools/check-release-tag.sh "${{ inputs.version }}"
+          ./tools/check-release-tag.sh "$RELEASE_VERSION"
 
       - name: 构建并验证固定官方内核
         run: |
@@ -70,9 +72,11 @@ jobs:
           cat ./*.sha256
 
       - name: 复验新版本与包内固定内核
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          test "$(tar -xOzf dist/MlClash_${{ inputs.version }}_armv7_koolshare.tar.gz mlclash/version)" = "3.2.1"
-          test "$(tar -xOzf dist/MlClash_${{ inputs.version }}_armv7_merlin.tar.gz MlClash/version)" = "3.2.1"
+          test "$(tar -xOzf dist/MlClash_${RELEASE_VERSION}_armv7_koolshare.tar.gz mlclash/version)" = "$RELEASE_VERSION"
+          test "$(tar -xOzf dist/MlClash_${RELEASE_VERSION}_armv7_merlin.tar.gz MlClash/version)" = "$RELEASE_VERSION"
           test "$(shasum -a 256 dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1 | awk '{print $1}')" = "b842f4ec34bec1532971bcf48b7e24d8c4813b180cb0fd9095a472dd86b82861"
 
       - uses: actions/upload-artifact@v4
@@ -86,18 +90,19 @@ jobs:
         if: ${{ inputs.attach }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          tag="v${{ inputs.version }}"
+          tag="v${RELEASE_VERSION}"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "拒绝覆盖已存在的 Release：$tag" >&2
             exit 1
           fi
           gh release create "$tag" --title "$tag" --notes "由 CI 构建的安装包"
           gh release upload "$tag" \
-            "dist/MlClash_${{ inputs.version }}_armv7_koolshare.tar.gz" \
-            "dist/MlClash_${{ inputs.version }}_armv7_koolshare.tar.gz.sha256" \
-            "dist/MlClash_${{ inputs.version }}_armv7_merlin.tar.gz" \
-            "dist/MlClash_${{ inputs.version }}_armv7_merlin.tar.gz.sha256" \
+            "dist/MlClash_${RELEASE_VERSION}_armv7_koolshare.tar.gz" \
+            "dist/MlClash_${RELEASE_VERSION}_armv7_koolshare.tar.gz.sha256" \
+            "dist/MlClash_${RELEASE_VERSION}_armv7_merlin.tar.gz" \
+            "dist/MlClash_${RELEASE_VERSION}_armv7_merlin.tar.gz.sha256" \
             "dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1" \
             "dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12-upx5.3.1.sha256" \
             "dist/mihomo-linux-armv7-v1.19.35-af0c8cd6-go1.26.12.buildinfo"

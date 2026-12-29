@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestProbeExitIPParsesAndClassifies(t *testing.T) {
@@ -81,4 +83,30 @@ func TestParseIPQualityFromIpAPI(t *testing.T) {
 		t.Error("失败响应应当报错")
 	}
 	t.Logf("✓ IP 质量推导：%d 种情况正确", len(cases))
+}
+
+func TestCachedNetInfoUsesLatestNodeQuality(t *testing.T) {
+	a := newBackendTestApp(t)
+	a.netInfo.data = &NetInfo{Node: "current"}
+	a.netInfo.at = time.Now()
+	a.quality.Items = map[string]NodeQuality{"other": {Level: "good"}}
+
+	for _, want := range []string{"unknown", "risky"} {
+		rec := httptest.NewRecorder()
+		a.handleNetInfo(rec, httptest.NewRequest(http.MethodGet, "/api/netinfo", nil))
+		var body struct {
+			Info   NetInfo
+			Cached bool
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if !body.Cached || body.Info.NodeQuality != want {
+			t.Fatalf("wanted cached node quality %s: %s", want, rec.Body.String())
+		}
+		a.quality.Items["current"] = NodeQuality{Level: "risky"}
+	}
+	if a.netInfo.data.NodeQuality != "" {
+		t.Fatal("quality response mutated shared netinfo")
+	}
 }

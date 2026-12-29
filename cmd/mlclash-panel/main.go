@@ -415,12 +415,20 @@ func (a *App) withAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if c, err := r.Cookie("mmp_token"); err == nil && c.Value != "" && c.Value == session {
+		if panelSessionAllowed(r, pwd, session) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		writeErr(w, http.StatusUnauthorized, "未登录")
 	})
+}
+
+func panelSessionAllowed(r *http.Request, password, session string) bool {
+	if password == "" {
+		return true
+	}
+	c, err := r.Cookie("mmp_token")
+	return err == nil && c.Value != "" && c.Value == session
 }
 
 func isLoopback(addr string) bool {

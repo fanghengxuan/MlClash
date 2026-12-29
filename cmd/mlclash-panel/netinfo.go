@@ -43,6 +43,7 @@ type NetInfo struct {
 	Connections int       `json:"connections"`
 	MemoryMB    float64   `json:"memoryMb"`
 	Node        string    `json:"node"`
+	NodeQuality string    `json:"nodeQuality"` // good | normal | risky | unknown
 	NodeDelayAt string    `json:"nodeDelayAt"`
 	UpTotal     int64     `json:"upTotal"`
 	DownTotal   int64     `json:"downTotal"`
@@ -441,7 +442,19 @@ func (a *App) collectNetInfo() *NetInfo {
 	return info
 }
 
-// handleNetInfo 返回网络状态；结果缓存 20 秒，避免反复外呼。
+func (a *App) netInfoWithQuality(info *NetInfo) *NetInfo {
+	if info == nil {
+		return nil
+	}
+	out := *info
+	out.NodeQuality = "unknown"
+	if q, ok := a.qualityOf(info.Node); ok && q.Level != "" {
+		out.NodeQuality = q.Level
+	}
+	return &out
+}
+
+// handleNetInfo 返回网络状态；结果缓存 60 秒，避免反复外呼。
 func (a *App) handleNetInfo(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("refresh") != ""
 
@@ -449,7 +462,7 @@ func (a *App) handleNetInfo(w http.ResponseWriter, r *http.Request) {
 	if !force && a.netInfo.data != nil && time.Since(a.netInfo.at) < 60*time.Second {
 		data := a.netInfo.data
 		a.netInfo.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"ok": true, "info": data, "cached": true})
+		writeJSON(w, 200, map[string]any{"ok": true, "info": a.netInfoWithQuality(data), "cached": true})
 		return
 	}
 	if !force && a.netInfo.probing {
@@ -480,7 +493,7 @@ func (a *App) handleNetInfo(w http.ResponseWriter, r *http.Request) {
 	a.netInfo.data = info
 	a.netInfo.at = time.Now()
 	a.netInfo.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"ok": true, "info": info})
+	writeJSON(w, 200, map[string]any{"ok": true, "info": a.netInfoWithQuality(info)})
 }
 
 var _ = fmt.Sprintf

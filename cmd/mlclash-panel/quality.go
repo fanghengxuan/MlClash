@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -256,10 +257,11 @@ func (a *App) scanNodeQuality() {
 	a.addLog("info", fmt.Sprintf("开始检测 %d 个节点的出口质量", len(scanNames)))
 
 	client := a.qualityClient()
-	deadline := time.Now().Add(qualityScanTotalTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), qualityScanTotalTimeout)
+	defer cancel()
 	items := make(map[string]NodeQuality, len(scanNames))
 	for i, name := range scanNames {
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil {
 			a.addLog("warning", "质量检测超时，保存已完成的结果")
 			break
 		}
@@ -275,7 +277,11 @@ func (a *App) scanNodeQuality() {
 			if !a.canScanQualityPort() {
 				return
 			}
-			q = a.probeQualityVia(client)
+			q = probeQualityVia(ctx, client)
+			if ctx.Err() != nil {
+				a.addLog("warning", "质量检测超时，保存已完成的结果")
+				break
+			}
 		}
 		items[name] = q
 		if i < len(scanNames)-1 {
@@ -363,28 +369,53 @@ func (a *App) qualityClient() *http.Client {
 	}
 }
 
-func (a *App) probeQualityVia(client *http.Client) NodeQuality {
+func probeQualityVia(ctx context.Context, client *http.Client) NodeQuality {
 	now := time.Now().Unix()
-	req, err := http.NewRequest("GET", ipAPIURL, nil)
+	sources := []struct {
+		url   string
+		parse func([]byte) (*IPQuality, error)
+	}{
+		{ipAPIURL, parseIPQualityIpAPI},
+		{ipQualityURL, parseIPQualityIS},
+		{ipQualityFallbackURL, parseIPQualityCO},
+	}
+	var errs []string
+	for _, source := range sources {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err().Error())
+			break
+		}
+		q, err := fetchNodeQuality(ctx, client, source.url, source.parse)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		result := NodeQuality{Level: q.Level, Type: q.Type, IP: q.IP, At: now}
+		if q.Level == "unknown" {
+			result.Err = "查询源未提供风险标记"
+		}
+		return result
+	}
+	return NodeQuality{Level: "unknown", At: now, Err: strings.Join(errs, "；")}
+}
+
+func fetchNodeQuality(ctx context.Context, client *http.Client, endpoint string, parse func([]byte) (*IPQuality, error)) (*IPQuality, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return NodeQuality{Level: "unknown", At: now, Err: err.Error()}
+		return nil, err
 	}
 	req.Header.Set("User-Agent", "MlClash/"+panelVersion)
 	resp, err := client.Do(req)
 	if err != nil {
-		return NodeQuality{Level: "unknown", At: now, Err: err.Error()}
+		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: HTTP %d", req.URL.Host, resp.StatusCode)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return NodeQuality{Level: "unknown", At: now, Err: err.Error()}
+		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return NodeQuality{Level: "unknown", At: now, Err: "HTTP " + itoa(resp.StatusCode)}
-	}
-	q, err := parseIPQualityIpAPI(body)
-	if err != nil {
-		return NodeQuality{Level: "unknown", At: now, Err: err.Error()}
-	}
-	return NodeQuality{Level: q.Level, Type: q.Type, IP: q.IP, At: now}
+	return parse(body)
 }

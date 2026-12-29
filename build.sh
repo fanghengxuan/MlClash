@@ -176,7 +176,7 @@ done
 
 if [ "${NOKERNEL:-0}" != "1" ]; then
 	if [ -n "$KERNEL_SRC" ]; then
-		echo ">>> 校验外部内核：${KERNEL_BIN}（$(wc -c < "$KERNEL_BIN") 字节）"
+		ensure_kernel --no-build
 		if command -v file >/dev/null 2>&1; then
 			file "$KERNEL_BIN"
 		fi
@@ -184,7 +184,6 @@ if [ "${NOKERNEL:-0}" != "1" ]; then
 		case "$MODE" in
 			full)
 				ensure_kernel
-				fetch_rules
 				;;
 			offline)
 				ensure_kernel --no-build
@@ -192,9 +191,8 @@ if [ "${NOKERNEL:-0}" != "1" ]; then
 				;;
 		esac
 	fi
-	ensure_kernel --no-build
 fi
-[ -s "$CACHE/chnroute.txt" ] || { [ -s "$CACHE/chnroute.txt" ] || fetch_rules; }
+fetch_rules
 
 build_panel
 

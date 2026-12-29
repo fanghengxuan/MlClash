@@ -83,7 +83,22 @@ func publicSettings(s Settings) map[string]any {
 
 func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	a.mu.RLock()
-	s := a.settings
+	s, session := a.settings, a.session
+	panel := map[string]any{
+		"version":  panelVersion,
+		"uptime":   int64(time.Since(a.startedAt).Seconds()),
+		"platform": "linux/arm",
+	}
+	if !panelSessionAllowed(r, s.PanelPassword, session) {
+		a.mu.RUnlock()
+		writeJSON(w, 200, map[string]any{
+			"ok":     true,
+			"panel":  panel,
+			"engine": map[string]any{"running": a.engine.Running()},
+		})
+		return
+	}
+	panel["dataDir"] = a.dataDir
 	subCount := len(a.subs)
 	nodeCount := 0
 	var lastRefresh int64
@@ -126,13 +141,8 @@ func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, 200, map[string]any{
-		"ok": true,
-		"panel": map[string]any{
-			"version":  panelVersion,
-			"uptime":   int64(time.Since(a.startedAt).Seconds()),
-			"platform": "linux/arm",
-			"dataDir":  a.dataDir,
-		},
+		"ok":     true,
+		"panel":  panel,
 		"engine": engine,
 		"net": map[string]any{
 			"uploadSpeed":   last.Up,
