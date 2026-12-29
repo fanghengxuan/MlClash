@@ -828,6 +828,10 @@ func (a *App) handleSelect(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "group 与 node 不能为空")
 		return
 	}
+	if body.Group == groupQuality {
+		writeErr(w, http.StatusForbidden, "质量检测组仅供内部探测")
+		return
+	}
 	if !a.engine.Running() {
 		writeErr(w, 400, "内核未运行")
 		return
