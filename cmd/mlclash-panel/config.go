@@ -267,9 +267,9 @@ func buildConfig(s Settings, deps configDependencies) map[string]any {
 			"tolerance": autoTolerance,
 		},
 	}
-	// 订阅更新后的质量检测会把被公开库标记为代理/VPN/Tor 的节点排除出自动选择；
-	// 组内仍由 url-test 按延迟选。
+	// 主组和自动组排除已标记的风险节点，订阅子组保留手动选择入口。
 	if deps.autoExclude != "" {
+		groups[0].(map[string]any)["exclude-filter"] = deps.autoExclude
 		groups[1].(map[string]any)["exclude-filter"] = deps.autoExclude
 	}
 	groups = append(groups, subGroups...)

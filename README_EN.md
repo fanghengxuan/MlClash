@@ -14,7 +14,7 @@
 
 **MlClash** is a mihomo proxy plugin for ASUS Merlin routers (Asuswrt-Merlin / gnuton). One package bundles the mihomo slim core, transparent IPv4/IPv6 forwarding and a web panel. No side router, Docker container or external controller is required — LAN devices go through the proxy as soon as they join Wi-Fi.
 
-> Current version **3.2.1**: pins the MetaCubeX/mihomo v1.19.35 kernel source and digests and hardens package and online updates. See [CHANGELOG.md](CHANGELOG.md).
+> Current version **3.2.2**: pins the MetaCubeX/mihomo v1.19.35 kernel source and digests and hardens package and online updates. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Core features
 
@@ -22,7 +22,7 @@
 |---|---|
 | **Router-level transparent proxy** | IPv4 and IPv6 TCP traffic redirected to mihomo via `iptables` / `ip6tables` REDIRECT; zero client setup |
 | **Subscriptions & nodes** | URL import or pasted config, include/exclude regex, per-subscription intervals, manual and URL-test groups |
-| **Exit IP quality** | After each subscription refresh, exit IPs are probed in the background and labeled Good / Normal / Risky; URL-test groups exclude risky nodes |
+| **Exit IP quality** | After each subscription refresh, exit IPs are probed in the background and labeled Good / Normal / Risky; the main selector and automatic group exclude risky nodes |
 | **Rules & routing** | `rule` / `global` / `direct` modes; China-direct preset (GeoSite, optional GeoIP, chnroute) |
 | **Ad blocking & DNS** | Optional anti-AD list (~100k domains); `redir-host` or `fake-ip` |
 | **Panel & operations** | Overview, nodes, subscriptions, rules, connections, logs and settings; SSE logs; kernel update and rollback; backup/restore; scheduled restart and watchdog |

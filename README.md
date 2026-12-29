@@ -14,7 +14,7 @@
 
 **MlClash** 是运行在华硕路由器（Asuswrt-Merlin / gnuton 固件）上的 mihomo 代理插件。一个安装包里包含 mihomo slim 内核、IPv4/IPv6 透明代理和 Web 面板，不需要旁路由、Docker 或额外控制器：局域网设备连上 Wi-Fi 即走代理。
 
-> 当前版本 **3.2.1**：固定 MetaCubeX/mihomo v1.19.35 内核来源与摘要，并加固安装和在线更新。详见 [CHANGELOG.md](CHANGELOG.md)。
+> 当前版本 **3.2.2**：固定 MetaCubeX/mihomo v1.19.35 内核来源与摘要，并加固安装和在线更新。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 核心功能
 
@@ -22,7 +22,7 @@
 |---|---|
 | **路由器级透明代理** | IPv4 与 IPv6 TCP 流量经 `iptables` / `ip6tables` REDIRECT 到 mihomo，LAN 设备零配置 |
 | **订阅与节点** | 链接导入或粘贴配置，支持包含/排除正则、单订阅更新间隔、手动与 URL 测速分组 |
-| **节点出口质量** | 订阅更新后后台探测出口 IP，标记「良好 / 一般 / 有风险」；自动选择排除风险节点 |
+| **节点出口质量** | 订阅更新后后台探测出口 IP，标记「良好 / 一般 / 有风险」；主组和自动选择排除风险节点 |
 | **规则与分流** | `rule` / `global` / `direct` 三种模式；国内直连预设（GeoSite、可选 GeoIP、chnroute） |
 | **去广告与 DNS** | 可选 anti-AD 列表（约 10 万条）；`redir-host` 或 `fake-ip` |
 | **面板与运维** | 概览、节点、订阅、规则、连接、日志、设置；SSE 实时日志；内核更新与回滚；备份恢复；定时重启与看门狗 |

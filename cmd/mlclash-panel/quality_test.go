@@ -158,10 +158,12 @@ func TestBuildConfigQualityWiring(t *testing.T) {
 		t.Errorf("listener 配置不对：%v", l)
 	}
 
-	var auto, quality map[string]any
+	var main, auto, quality map[string]any
 	for _, g := range cfg["proxy-groups"].([]any) {
 		m := g.(map[string]any)
 		switch m["name"] {
+		case groupMain:
+			main = m
 		case groupAuto:
 			auto = m
 		case groupQuality:
@@ -170,6 +172,9 @@ func TestBuildConfigQualityWiring(t *testing.T) {
 	}
 	if auto == nil || auto["exclude-filter"] == nil {
 		t.Errorf("自动选择组应带 exclude-filter：%v", auto)
+	}
+	if main == nil || main["exclude-filter"] != auto["exclude-filter"] {
+		t.Errorf("主组和自动选择组应使用相同的排除规则：%v", main)
 	}
 	if quality == nil || quality["hidden"] != true {
 		t.Errorf("质量检测组应为 hidden：%v", quality)
