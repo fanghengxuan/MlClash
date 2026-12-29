@@ -116,6 +116,7 @@ type configProvider struct {
 type configDependencies struct {
 	providers   []configProvider
 	qualityPort int
+	evaluation  bool
 	autoExclude string
 	antiAdPath  string
 	geoSite     bool
@@ -139,6 +140,7 @@ func (a *App) prepareConfig(input configSnapshot) (configDependencies, error) {
 		return deps, errors.New("没有可用的订阅节点，请先更新订阅")
 	}
 	s := input.settings
+	deps.evaluation = a.evaluation != nil
 	deps.autoExclude = a.autoExcludeFilter()
 	deps.qualityPort = a.qualityPortCandidate(s)
 	withAds := s.Mode == "rule" && s.AdBlock
@@ -238,6 +240,9 @@ func buildConfig(s Settings, deps configDependencies) map[string]any {
 	cfg["proxy-providers"] = providers
 
 	mainProxies := []any{groupAuto}
+	if deps.evaluation {
+		mainProxies = append(mainProxies, groupEvaluation)
+	}
 	mainProxies = append(mainProxies, subGroups2Names(subGroups)...)
 	mainProxies = append(mainProxies, "DIRECT")
 
@@ -273,6 +278,12 @@ func buildConfig(s Settings, deps configDependencies) map[string]any {
 		groups[1].(map[string]any)["exclude-filter"] = deps.autoExclude
 	}
 	groups = append(groups, subGroups...)
+	if deps.evaluation {
+		groups = append(groups, map[string]any{
+			"name": groupEvaluation, "type": "select", "proxies": []any{"REJECT"},
+			"use": toAnySlice(useIDs),
+		})
+	}
 	// 内部质量检测组：只被本地 listener 使用，不对用户展示。
 	groups = append(groups, map[string]any{
 		"name":   groupQuality,

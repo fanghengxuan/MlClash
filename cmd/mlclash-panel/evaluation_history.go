@@ -44,7 +44,9 @@ type evaluationSample struct {
 	HTTP        evaluationStage
 	HTTPS       evaluationStage
 	Final       uint8
-	Reserved    [5]byte
+	Period      uint8
+	Class       uint8
+	Reserved    [3]byte
 }
 
 type evaluationHistory struct {
@@ -54,12 +56,18 @@ type evaluationHistory struct {
 	nextID       uint64
 	slotStart    time.Time
 	tokens       int
+	classTokens  [3]int
+	idCeiling    uint64
 	blockedUntil time.Time
 }
 
 // reserve consumes both tokens for a pair while holding the same lock that
 // records its unknown result. A canceled or partial pair has no refund path.
 func (h *evaluationHistory) reserve(now time.Time, node uint64, target uint32) (uint64, bool) {
+	return h.reserveClass(now, node, target, evaluationUnclassified, 0, 0)
+}
+
+func (h *evaluationHistory) reserveClass(now time.Time, node uint64, target uint32, class evaluationClass, slotOfDay, period uint8) (uint64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -67,11 +75,11 @@ func (h *evaluationHistory) reserve(now time.Time, node uint64, target uint32) (
 		return 0, false
 	}
 	h.expire(now)
-	if len(h.rows) >= evaluationHistoryLimit || !h.charge(now, 2) {
+	if len(h.rows) >= evaluationHistoryLimit || (h.idCeiling != 0 && h.nextID >= h.idCeiling) || !h.chargeClass(now, 2, class, slotOfDay) {
 		return 0, false
 	}
 	h.nextID++
-	h.rows = append(h.rows, evaluationSample{ID: h.nextID, At: now.Unix(), Node: node, Target: target})
+	h.rows = append(h.rows, evaluationSample{ID: h.nextID, At: now.Unix(), Node: node, Target: target, Class: uint8(class), Period: period})
 	return h.nextID, true
 }
 
@@ -97,6 +105,77 @@ func (h *evaluationHistory) charge(now time.Time, cost int) bool {
 	}
 	h.tokens -= cost
 	return true
+}
+
+type evaluationClass uint8
+
+const (
+	evaluationExplore evaluationClass = iota
+	evaluationQualify
+	evaluationReserve
+	evaluationUnclassified
+)
+
+// Within each four-hour period, these quotas sum to 36 exploration,
+// 108 qualification and 48 risk/confirmation tokens, with no borrowing.
+func evaluationQuotas(slot uint8) [3]int {
+	slot %= 16
+	explore := 2
+	if slot == 0 || slot == 8 {
+		explore = 4
+	}
+	reserve := 2
+	if slot%2 == 1 {
+		reserve = 4
+	}
+	return [3]int{explore, evaluationSlotTokens - explore - reserve, reserve}
+}
+
+func (h *evaluationHistory) chargeClass(now time.Time, cost int, class evaluationClass, slotOfDay uint8) bool {
+	if class > evaluationReserve {
+		return h.charge(now, cost)
+	}
+	slot := now.Truncate(evaluationSlot)
+	if slot.After(h.slotStart) {
+		h.classTokens = evaluationQuotas(slotOfDay)
+	}
+	if h.classTokens[class] < cost || !h.charge(now, cost) {
+		return false
+	}
+	h.classTokens[class] -= cost
+	return true
+}
+
+func (h *evaluationHistory) reserveRiskClass(now time.Time, slotOfDay uint8) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.chargeClass(now, 1, evaluationReserve, slotOfDay)
+}
+
+const evaluationIDBlock = uint64(1 << 32)
+
+// The ceiling is committed before any ID from the new block can escape.
+// Unused IDs from a previous process are deliberately skipped.
+func (h *evaluationHistory) allocateIDBlock(path string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lock, err := acquireKernelFileLock(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	var ceiling uint64
+	if err := readJSON(path, &ceiling); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if ceiling < h.nextID || ceiling > ^uint64(0)-evaluationIDBlock {
+		return errors.New("evaluation ID checkpoint missing, inconsistent or exhausted")
+	}
+	if err := writeJSONAtomic(path, ceiling+evaluationIDBlock); err != nil {
+		return err
+	}
+	h.nextID, h.idCeiling = ceiling, ceiling+evaluationIDBlock
+	return nil
 }
 
 func (h *evaluationHistory) expire(now time.Time) {

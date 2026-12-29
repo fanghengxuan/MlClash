@@ -150,13 +150,16 @@ type ConnSnapshot struct {
 	Connections   []struct {
 		ID       string `json:"id"`
 		Metadata struct {
-			Host      string `json:"host"`
-			SniffHost string `json:"sniffHost"`
-			DestIP    string `json:"destinationIP"`
-			DestPort  string `json:"destinationPort"`
-			Network   string `json:"network"`
-			Type      string `json:"type"` // 入口类型：Redir / Tun / Socks / HTTP…
-			Process   string `json:"processPath"`
+			SourceIP    string `json:"sourceIP"`
+			SourcePort  string `json:"sourcePort"`
+			InboundPort string `json:"inboundPort"`
+			Host        string `json:"host"`
+			SniffHost   string `json:"sniffHost"`
+			DestIP      string `json:"destinationIP"`
+			DestPort    string `json:"destinationPort"`
+			Network     string `json:"network"`
+			Type        string `json:"type"` // 入口类型：Redir / Tun / Socks / HTTP…
+			Process     string `json:"processPath"`
 		} `json:"metadata"`
 		Upload      int64    `json:"upload"`
 		Download    int64    `json:"download"`
@@ -170,6 +173,10 @@ type ConnSnapshot struct {
 func (c *ClashClient) Connections() (*ConnSnapshot, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
+	return c.connectionsContext(ctx)
+}
+
+func (c *ClashClient) connectionsContext(ctx context.Context) (*ConnSnapshot, error) {
 	var v ConnSnapshot
 	if err := c.do(ctx, "GET", "/connections", nil, &v); err != nil {
 		return nil, err

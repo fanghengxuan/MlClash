@@ -87,12 +87,15 @@ type App struct {
 	ipqData *IPQuality
 
 	// 节点出口质量（订阅更新后全量检测一次，持久化在 dataDir/quality.json）
-	qualityMu      sync.Mutex
-	quality        qualityStore
-	qualityTimer   *time.Timer
-	qualityBusy    bool
-	qualityPending bool
-	qualityPortNum int // initialized before serving requests
+	qualityMu           sync.Mutex
+	quality             qualityStore
+	qualityTimer        *time.Timer
+	qualityBusy         bool
+	qualityPending      bool
+	evaluation          *evaluationRuntime
+	evaluationProbeLock sync.Mutex
+	evaluationSelection sync.Mutex
+	qualityPortNum      int // initialized before serving requests
 
 	// 定时重启的进度（持久化在 dataDir/restart.json）
 	restartMu       sync.Mutex
@@ -137,6 +140,9 @@ func main() {
 	app.loadRestartState()
 	app.loadSubs()
 	app.loadQuality()
+	if err := app.initEvaluation(time.Now()); err != nil {
+		log.Printf("节点评估已停用：%v", err)
+	}
 	app.clash = NewClashClient(fmt.Sprintf("127.0.0.1:%d", app.settings.APIPort), app.settings.ClashSecret)
 	app.engine = NewEngine(app)
 	kernelRecoveryFailed := false
@@ -186,6 +192,9 @@ func main() {
 
 	app.samples.Start()
 	app.hub.Start()
+	if app.evaluation != nil {
+		safeLoop("node-evaluation", app.evaluationLoop)
+	}
 	safeLoop("rule-scheduler", app.ruleScheduler)
 	safeLoop("restart-scheduler", app.restartScheduler)
 	safeLoop("storage-janitor", app.storageJanitor)
@@ -464,6 +473,9 @@ func (a *App) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/subs/import", a.handleImportSub)
 	mux.HandleFunc("GET /api/subs/{id}/raw", a.handleSubRaw)
 
+	mux.HandleFunc("GET /api/evaluation", a.handleEvaluation)
+	mux.HandleFunc("PUT /api/evaluation", a.handleEvaluation)
+	mux.HandleFunc("POST /api/evaluation/throughput", a.handleEvaluationThroughput)
 	mux.HandleFunc("GET /api/nodes", a.handleNodes)
 	mux.HandleFunc("PUT /api/select", a.handleSelect)
 	mux.HandleFunc("GET /api/delay", a.handleDelayOne)

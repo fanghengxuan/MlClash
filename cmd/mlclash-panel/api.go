@@ -828,7 +828,7 @@ func (a *App) handleSelect(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "group 与 node 不能为空")
 		return
 	}
-	if body.Group == groupQuality {
+	if body.Group == groupQuality || body.Group == groupEvaluation {
 		writeErr(w, http.StatusForbidden, "质量检测组仅供内部探测")
 		return
 	}
@@ -836,9 +836,20 @@ func (a *App) handleSelect(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "内核未运行")
 		return
 	}
+	a.evaluationSelection.Lock()
+	defer a.evaluationSelection.Unlock()
+	if body.Group == groupMain && body.Node == groupEvaluation {
+		if err := a.activateEvaluation(); err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+	}
 	if err := a.clash.Select(body.Group, body.Node); err != nil {
 		writeErr(w, 502, "切换节点失败："+err.Error())
 		return
+	}
+	if a.evaluation != nil && body.Group == groupMain {
+		a.evaluation.streak = evaluationStreak{}
 	}
 	a.addLog("info", fmt.Sprintf("切换 %s → %s", body.Group, body.Node))
 	writeJSON(w, 200, okBody(nil))

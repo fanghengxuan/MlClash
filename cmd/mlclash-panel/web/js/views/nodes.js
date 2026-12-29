@@ -57,6 +57,25 @@
           '<button class="icon-btn" type="button" data-n="sort" aria-label="排序" title="排序">' + MM.icon('sort') + '</button>' +
         '</div>' +
       '</div>' +
+      '<details class="card" data-n="evaluation"><summary>场景评估</summary>' +
+        '<form>' +
+          '<label><input name="enabled" type="checkbox"> 启用后台评估</label>' +
+          '<label>必达 HTTPS 目标 <input name="target1" type="url"></label>' +
+          '<label>预期状态 <input name="status1" type="number" min="200" max="399" value="200"></label>' +
+          '<label>第二目标 <input name="target2" type="url"></label>' +
+          '<label>预期状态 <input name="status2" type="number" min="200" max="399" value="204"></label>' +
+          '<label>晚高峰开始小时 <input name="peakHour" type="number" min="0" max="23"></label>' +
+          '<label>UTC 时差（分钟） <input name="utcOffset" type="number" step="15" min="-720" max="840"></label>' +
+          '<label>出口地区 <input name="region" maxlength="2" placeholder="不限"></label>' +
+          '<button class="btn btn-small" type="submit">保存场景</button>' +
+          '<button class="btn btn-small" type="button" data-n="evaluationStats">查看评估</button>' +
+          '<output aria-live="polite"></output>' +
+        '</form><div data-n="evaluationResults"></div>' +
+        '<form data-n="throughput"><label>节点 <select name="node"></select></label>' +
+          '<button class="btn btn-small" type="submit">测试吞吐（最多 1 MiB）</button>' +
+          '<output aria-live="polite"></output>' +
+        '</form>' +
+      '</details>' +
       '<div class="group-chips" data-n="chips" role="tablist" aria-label="代理组"></div>' +
       '<div class="toolbar-note hidden" data-n="preview"></div>' +
       '<div class="error-slot" data-n="errors"></div>' +
@@ -87,6 +106,8 @@
       empty: root.querySelector('[data-n="empty"]')
     };
 
+    bindEvaluation(root);
+
     var debounced = MM.debounce(function () {
       state().ui.nodeQuery = refs.search.value;
       refs.clear.classList.toggle('hidden', !refs.search.value);
@@ -108,6 +129,84 @@
     refs.pinTest.addEventListener('click', function () {
       var g = resolveGroup();
       if (g) testGroup(g);
+    });
+  }
+
+  function bindEvaluation(root) {
+    var details = root.querySelector('[data-n="evaluation"]');
+    var form = details.querySelector('form');
+    var fields = form.elements;
+    var output = form.querySelector('output');
+    var results = details.querySelector('[data-n="evaluationResults"]');
+    var throughput = details.querySelector('[data-n="throughput"]');
+    var throughputOutput = throughput.querySelector('output');
+
+    function showStatus(d) {
+      output.textContent = d.config.enabled ?
+        ('已记录 ' + d.samples + ' 组采样 · ' + (d.samplingReady ? '可采样' : '等待资源')) : '评估已停用';
+    }
+
+    details.addEventListener('toggle', function () {
+      if (!details.open) return;
+      MM.api('/api/evaluation').then(function (d) {
+        var cfg = d.config;
+        fields.enabled.checked = cfg.enabled;
+        fields.peakHour.value = cfg.peakHour;
+        fields.utcOffset.value = cfg.utcOffsetMinutes;
+        fields.region.value = cfg.region || '';
+        [1, 2].forEach(function (i) {
+          var target = (cfg.targets || [])[i - 1];
+          fields['target' + i].value = target ? target.url : '';
+          fields['status' + i].value = target ? target.status : (i === 1 ? 200 : 204);
+        });
+        showStatus(d);
+      }).catch(function (err) { output.textContent = err.message; });
+    });
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var targets = [1, 2].map(function (i) {
+        return { url: fields['target' + i].value.trim(), status: Number(fields['status' + i].value) };
+      }).filter(function (target) { return target.url; });
+      MM.api('/api/evaluation', { method: 'PUT', body: {
+        enabled: fields.enabled.checked, peakHour: Number(fields.peakHour.value),
+        utcOffsetMinutes: Number(fields.utcOffset.value), region: fields.region.value.trim().toUpperCase(), targets: targets
+      }}).then(function () {
+        output.textContent = '场景已保存';
+      }).catch(function (err) { output.textContent = err.message; });
+    });
+    details.querySelector('[data-n="evaluationStats"]').addEventListener('click', function () {
+      MM.api('/api/evaluation?details=1').then(function (d) {
+        showStatus(d);
+        results.replaceChildren();
+        throughput.elements.node.replaceChildren();
+        (d.nodes || []).forEach(function (node) {
+          var item = document.createElement('details');
+          var summary = document.createElement('summary');
+          summary.textContent = node.name + ' · ' + (node.qualified ? '合格' : '尚未合格');
+          item.appendChild(summary);
+          Object.keys(node.targets).forEach(function (host) {
+            node.targets[host].forEach(function (stats, i) {
+              var line = document.createElement('div');
+              var count = stats.httpsSuccessAttempts || [0, 0];
+              line.textContent = host + (i ? ' 晚高峰 ' : ' 离峰 ') + count[0] + '/' + count[1] +
+                ' 成功，未知 ' + stats.unknownPairs + (stats.ttfbP95Ms === undefined ? '' :
+                  '，P50 ' + stats.ttfbP50Ms + 'ms，P95 ' + stats.ttfbP95Ms + 'ms');
+              item.appendChild(line);
+            });
+          });
+          results.appendChild(item);
+          throughput.elements.node.add(new Option(node.name, node.name));
+        });
+      }).catch(function (err) { output.textContent = err.message; });
+    });
+    throughput.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var node = throughput.elements.node.value;
+      if (!node) return;
+      throughputOutput.textContent = '测试中…';
+      MM.api('/api/evaluation/throughput', { method: 'POST', body: { node: node } }).then(function (d) {
+        throughputOutput.textContent = d.bytes + ' 字节 / ' + d.elapsedMs + ' ms';
+      }).catch(function (err) { throughputOutput.textContent = err.message; });
     });
   }
 

@@ -30,11 +30,12 @@ const (
 
 // NodeQuality 是单个节点出口 IP 的质量结果。
 type NodeQuality struct {
-	Level string `json:"level"` // good | normal | risky | unknown
-	Type  string `json:"type,omitempty"`
-	IP    string `json:"ip,omitempty"`
-	At    int64  `json:"at"`
-	Err   string `json:"err,omitempty"`
+	Level            string `json:"level"` // good | normal | risky | unknown
+	Type             string `json:"type,omitempty"`
+	IP               string `json:"ip,omitempty"`
+	At               int64  `json:"at"`
+	Err              string `json:"err,omitempty"`
+	EvidenceIdentity string `json:"evidenceIdentity,omitempty"`
 }
 
 type qualityStore struct {
@@ -214,6 +215,11 @@ func (a *App) scheduleQualityScan() {
 // scanNodeQuality 逐个切换内部质量组并探测出口 IP。
 // 同一 select 组一次只能指向一个节点，因此只能串行。
 func (a *App) scanNodeQuality() {
+	if a.evaluation != nil && a.evaluation.snapshot().Enabled {
+		return
+	}
+	a.evaluationProbeLock.Lock()
+	defer a.evaluationProbeLock.Unlock()
 	ticket := a.applyTicket()
 	if a.engine == nil || !a.engine.Running() {
 		return
